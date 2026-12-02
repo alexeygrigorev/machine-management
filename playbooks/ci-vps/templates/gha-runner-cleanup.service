@@ -1,0 +1,9 @@
+[Unit]
+Description=GitHub Actions self-hosted runner workdir cleanup and resilience check
+After=local-fs.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/gha-runner-cleanup.sh
+Nice=10
+IOSchedulingClass=idle
