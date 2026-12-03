@@ -103,7 +103,8 @@
         "DTC_ENVIRONMENT",
         "CANONICAL_ORIGIN",
         "DJANGO_ALLOWED_HOSTS",
-        "DJANGO_CSRF_TRUSTED_ORIGINS"
+        "DJANGO_CSRF_TRUSTED_ORIGINS",
+        "RELAY_NEWSLETTER_API_KEY"
       ],
       "environment": {
         "GUNICORN_CMD_ARGS": "--threads 4",

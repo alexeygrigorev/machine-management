@@ -124,7 +124,9 @@ Development's preflight identity must never overwrite these assertions.
 `destination_environment_optional` prevents source values from filling or
 overwriting optional production identity settings and AWS session tokens.
 In particular, a source session token must never be paired with the destination's
-permanent media reader key. Optional values may be absent at the destination.
+permanent media reader key. The website's `RELAY_NEWSLETTER_API_KEY` (the Relay key of client
+`dtc-newsletter`) is production-only too: a staging value never fills or
+replaces it. Optional values may be absent at the destination.
 
 ## Native Application settings
 
