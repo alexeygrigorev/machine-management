@@ -102,6 +102,19 @@ class ApexRoutesTests(unittest.TestCase):
         self.assertFalse(changed_again)
         self.assertEqual(again, updated)
 
+    def test_build_apex_routes_file_tls_mode_preserves_https_and_guard_without_acme(self):
+        base = synthetic_enforce_config()
+        updated, changed = apex.build_apex_routes(base, tls_mode="file")
+        self.assertTrue(changed)
+        self.assertEqual(
+            updated["http"]["routers"]["origin-websiteprod-allow-tls"]["tls"],
+            {"certResolver": "letsencrypt"},
+        )
+        for slug in ("websiteapex", "websitewww"):
+            self.assertEqual(updated["http"]["routers"][f"origin-{slug}-allow-tls"]["tls"], {})
+            self.assertEqual(updated["http"]["routers"][f"origin-{slug}-deny-tls"]["tls"], {})
+            self.assertIn("synthetic-prod-token-1", updated["http"]["routers"][f"origin-{slug}-allow-tls"]["rule"])
+
     def test_fails_closed_on_missing_router_missing_token_or_dev_overlap(self):
         for case in ("missing_router", "missing_token", "dev_overlap"):
             with self.subTest(case=case):
@@ -134,16 +147,19 @@ class ApexRoutesTests(unittest.TestCase):
             self.assertIn("origin-websiteapex-allow-tls", rendered["http"]["routers"])
             self.assertIn("origin-websitewww-allow-tls", rendered["http"]["routers"])
 
-    def test_verify_website_apex_origin_routes_checks_auth_and_denial(self):
+    def test_verify_website_apex_origin_routes_checks_auth_denial_and_viewer_sni(self):
         def fake_probe(scope, hostname, scheme="https", header=None, public=False, path=None, host_header=None):
+            effective_host = host_header or hostname
             if header == "synthetic-prod-token-1":
-                return "200" if host_header == "datatalks.club" else "301"
+                return "200" if effective_host == "datatalks.club" else "301"
             return "403"
 
         with patch.object(verify_origin, "ssh", return_value="synthetic-prod-token-1"), \
                 patch.object(verify_origin, "probe", side_effect=fake_probe) as mocked_probe:
             verify_origin.verify_website_apex_origin_routes()
-        self.assertEqual(mocked_probe.call_count, 12)
+        self.assertEqual(mocked_probe.call_count, 18)
+        viewer_sni_hosts = {c.args[1] for c in mocked_probe.call_args_list if c.kwargs.get("host_header") is None}
+        self.assertEqual(viewer_sni_hosts, {"datatalks.club", "www.datatalks.club"})
 
         def broken_probe(scope, hostname, scheme="https", header=None, public=False, path=None, host_header=None):
             return "200"  # Fails to deny unauthenticated requests
@@ -151,6 +167,16 @@ class ApexRoutesTests(unittest.TestCase):
         with patch.object(verify_origin, "ssh", return_value="synthetic-prod-token-1"), \
                 patch.object(verify_origin, "probe", side_effect=broken_probe):
             with self.assertRaisesRegex(Refused, "not denied"):
+                verify_origin.verify_website_apex_origin_routes()
+
+        def bad_viewer_sni(scope, hostname, scheme="https", header=None, public=False, path=None, host_header=None):
+            if host_header is None and hostname in ("datatalks.club", "www.datatalks.club"):
+                raise Refused(f"{hostname} https connection/certificate validation failed (curl 60)")
+            return fake_probe(scope, hostname, scheme, header, public, path, host_header)
+
+        with patch.object(verify_origin, "ssh", return_value="synthetic-prod-token-1"), \
+                patch.object(verify_origin, "probe", side_effect=bad_viewer_sni):
+            with self.assertRaisesRegex(Refused, "certificate validation failed"):
                 verify_origin.verify_website_apex_origin_routes()
 
     def test_apply_live_rolls_back_automatically_when_verification_fails(self):

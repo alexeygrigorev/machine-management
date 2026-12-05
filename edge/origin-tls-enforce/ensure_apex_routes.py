@@ -37,8 +37,10 @@ def extract_verify_headers(rule):
     return headers
 
 
-def build_apex_routes(data):
+def build_apex_routes(data, tls_mode="letsencrypt"):
     """Return (updated_config, changed) with guarded apex/www routes added."""
+    if tls_mode not in ("letsencrypt", "file"):
+        raise Refused(f"unsupported tls_mode: {tls_mode}")
     if not isinstance(data, dict):
         raise Refused("origin-enforce.yml root must be a mapping")
     updated = copy.deepcopy(data)
@@ -97,12 +99,15 @@ def build_apex_routes(data):
         if "middlewares" in prod_allow_http:
             allow_http["middlewares"] = copy.deepcopy(prod_allow_http["middlewares"])
 
+        allow_tls_block = {} if tls_mode == "file" else copy.deepcopy(prod_allow_tls["tls"])
+        deny_tls_block = {} if tls_mode == "file" else copy.deepcopy(prod_deny_tls["tls"])
+
         allow_tls = {
             "rule": f"Host(`{host}`) && ({header_expr})",
             "service": prod_svc,
             "entryPoints": ["https"],
             "priority": 200,
-            "tls": copy.deepcopy(prod_allow_tls["tls"]),
+            "tls": allow_tls_block,
         }
         if "middlewares" in prod_allow_tls:
             allow_tls["middlewares"] = copy.deepcopy(prod_allow_tls["middlewares"])
@@ -120,7 +125,7 @@ def build_apex_routes(data):
             "middlewares": [deny_mw_name],
             "entryPoints": ["https"],
             "priority": 150,
-            "tls": copy.deepcopy(prod_deny_tls["tls"]),
+            "tls": deny_tls_block,
         }
 
         expected_routers = {
@@ -195,7 +200,7 @@ def check_traefik_logs(host):
         raise Refused("coolify-proxy reported origin-website* configuration errors")
 
 
-def apply_live():
+def apply_live(tls_mode="letsencrypt"):
     """Back up origin-enforce.yml on contabo-a, apply apex/www routes, and verify or roll back."""
     host = "contabo-a"
     if verify_origin.ssh(host, "sudo test ! -f /data/coolify/proxy/dynamic/dev-route-guard.yml || printf present") == "present":
@@ -204,7 +209,7 @@ def apply_live():
 
     raw = verify_origin.ssh(host, f"sudo cat {shlex.quote(ENFORCE_PATH)}")
     current = yaml.safe_load(raw)
-    updated, changed = build_apex_routes(current)
+    updated, changed = build_apex_routes(current, tls_mode=tls_mode)
     if not changed:
         print("Already configured; verifying live state")
         verify_origin.verify()
@@ -239,11 +244,17 @@ def main():
     group.add_argument("--apply", action="store_true", help="Apply guarded apex/www routes on contabo-a with auto-rollback")
     group.add_argument("--rollback", metavar="BACKUP_PATH", help="Restore a timestamped origin-enforce.yml backup on contabo-a")
     parser.add_argument("--output", type=Path, help="Optional output path for --canary-file")
+    parser.add_argument(
+        "--tls-mode",
+        choices=("letsencrypt", "file"),
+        default="letsencrypt",
+        help="TLS mode for apex/www routers: 'file' (use website-apex-origin-tls.yml without HTTP-01) or 'letsencrypt'",
+    )
     args = parser.parse_args()
 
     if args.canary_file is not None:
         data = yaml.safe_load(args.canary_file.read_text())
-        updated, changed = build_apex_routes(data)
+        updated, changed = build_apex_routes(data, tls_mode=args.tls_mode)
         if args.output is not None:
             args.output.write_text(yaml.safe_dump(updated, sort_keys=False))
             print(f"Canary rendered (changed={changed}) to {args.output}")
@@ -259,7 +270,7 @@ def main():
         print(f"PASS: restored {args.rollback} on contabo-a")
         return 0
 
-    apply_live()
+    apply_live(tls_mode=args.tls_mode)
     return 0
 
 

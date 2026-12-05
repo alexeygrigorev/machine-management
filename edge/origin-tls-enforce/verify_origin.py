@@ -150,7 +150,14 @@ PY"""
             status = probe(scope, scope.domain, scheme, header, host_header=host)
             if status != expected_status:
                 raise Refused(f"{host} {scheme} authenticated readiness expected {expected_status}, got {status}")
-    print("PASS: contabo-a guarded HTTP/HTTPS origin routes verified for datatalks.club and www.datatalks.club")
+        # CloudFront forwards viewer SNI (AllViewer policy); validate trusted CA cert on viewer SNI too.
+        for value in (None, "invalid-origin-verification-value"):
+            if probe(scope, host, "https", value) != "403":
+                raise Refused(f"{host} viewer-SNI https missing/wrong header was not denied")
+        viewer_status = probe(scope, host, "https", header)
+        if viewer_status != expected_status:
+            raise Refused(f"{host} viewer-SNI https authenticated readiness expected {expected_status}, got {viewer_status}")
+    print("PASS: contabo-a guarded HTTP/HTTPS + trusted viewer-SNI routes verified for datatalks.club and www.datatalks.club")
 
 
 def verify():
@@ -183,6 +190,14 @@ for binary in ('iptables','ip6tables'):
   checks.append(any(f'--ctorigdstport {port} ' in line and line.endswith('-j DROP') for line in r.stdout.splitlines()))
 p=pathlib.Path('/data/coolify/proxy/dynamic/origin-enforce.yml')
 checks.append(p.is_file() and p.stat().st_uid == 0 and p.stat().st_mode & 0o777 == 0o600)
+apex_tls=pathlib.Path('/data/coolify/proxy/dynamic/website-apex-origin-tls.yml')
+if apex_tls.exists():
+ checks.append(apex_tls.is_file() and apex_tls.stat().st_uid == 0 and apex_tls.stat().st_mode & 0o777 == 0o600)
+ apex_dir=pathlib.Path('/data/coolify/proxy/website-apex-origin')
+ checks.append(apex_dir.is_dir() and apex_dir.stat().st_uid == 0 and apex_dir.stat().st_mode & 0o777 == 0o700)
+ for fname in ('fullchain.pem','privkey.pem'):
+  fp=apex_dir / fname
+  checks.append(fp.is_file() and fp.stat().st_uid == 0 and fp.stat().st_mode & 0o777 == 0o600)
 checks.append(subprocess.run(['systemctl','is-enabled','--quiet','edge-docker-user-restore']).returncode == 0)
 sys.exit(0 if all(checks) else 1)
 PY"""
