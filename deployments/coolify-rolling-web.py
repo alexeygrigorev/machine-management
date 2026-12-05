@@ -40,6 +40,26 @@ class SourceUnavailable(ValueError):
         self.reason = reason if reason in ('no-running-container', 'no-healthy-container') else None
 
 
+# A git-commit source must agree on the commit it runs. Coolify tags the private
+# image with its own checkout (SOURCE_COMMIT); the release pipeline declares the
+# commit it verified separately (SOURCE_SHA), which /health/ready reports.
+GIT_SOURCE_IDENTITY_KEYS = ('SOURCE_COMMIT', 'SOURCE_SHA')
+# A mixed source is normally replaced by the pipeline's next release, so it
+# waits like a source replacement. These reasons are raised before any write.
+SOURCE_IDENTITY_REASONS = ('source-identity-missing', 'source-identity-mismatch')
+
+
+class ReleaseIdentityDrift(ValueError):
+    """The declared release identity differs from the commit that runs."""
+
+    def __init__(self, message, *, reason=None):
+        super().__init__(message)
+        # Only fixed codes may reach logs; never expose environment values.
+        self.reason = reason if reason in (*SOURCE_IDENTITY_REASONS, 'identity-mismatch',
+                                           'no-running-container', 'image-mismatch',
+                                           'pin-changed') else None
+
+
 def failure_reason(error):
     """Identify the failing operation without exposing exception text or values."""
     frames = []
@@ -50,7 +70,7 @@ def failure_reason(error):
         traceback = traceback.tb_next
     operation = frames[-1] if frames else 'unknown'
     result = type(error).__name__ + '; operation=' + operation
-    if isinstance(error, SourceUnavailable) and error.reason:
+    if isinstance(error, (SourceUnavailable, ReleaseIdentityDrift)) and error.reason:
         result += '; source=' + error.reason
     return result
 
@@ -177,13 +197,17 @@ def rolling_guard(app, allowed_build_packs=('dockerimage',)):
         raise ValueError('Native application is not eligible for health-gated rolling updates')
 
 
+def source_ssh(config):
+    return ['ssh', '-F', config.get('ssh_config', '/home/alexey/.ssh/config'),
+        '-i', config.get('ssh_identity', '/home/alexey/.ssh/id_contabo'),
+        '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', config['ssh_host']]
+
+
 def source_state(config):
     uuid = config['source_uuid']
     if not re.fullmatch('[a-z0-9]+', uuid):
         raise ValueError('Invalid source identifier')
-    ssh = ['ssh', '-F', config.get('ssh_config', '/home/alexey/.ssh/config'),
-        '-i', config.get('ssh_identity', '/home/alexey/.ssh/id_contabo'),
-        '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', config['ssh_host']]
+    ssh = source_ssh(config)
     if config.get('source_container_prefix'):
         prefix = config['source_container_prefix']
         if not re.fullmatch(r'[a-zA-Z0-9_.-]+', prefix):
@@ -233,6 +257,53 @@ def source_image_tag_pattern(config):
     return formats[tag_format]
 
 
+def source_identity_keys(config):
+    keys = config.get('source_identity_keys', GIT_SOURCE_IDENTITY_KEYS)
+    if not keys or any(not isinstance(key, str) or not re.fullmatch('[A-Z0-9_]+', key) for key in keys):
+        raise ValueError('Invalid source identity keys')
+    return tuple(keys)
+
+
+def running_release(config, identity_keys):
+    """Return [(image, identity env)] for the running public containers."""
+    uuid = config['app_uuid']
+    if not re.fullmatch('[a-z0-9]+', uuid):
+        raise ValueError('Invalid application identifier')
+    # Identity values are selected on the host; no other environment value leaves it.
+    script = ('for id in $(sudo docker ps -q --filter label=dtc.rolling-web.application=' + uuid + '); do '
+              'sudo docker inspect --format "{{.Config.Image}} {{.Created}}" "$id"; '
+              'sudo docker inspect --format "{{range .Config.Env}}{{println .}}{{end}}" "$id" '
+              '| grep -E "^(' + '|'.join(identity_keys) + ')="; done; true')
+    output = subprocess.check_output(source_ssh(config) + [script], text=True,
+                                     stderr=subprocess.DEVNULL, timeout=30)
+    containers = []
+    for line in output.splitlines():
+        key, separator, value = line.partition('=')
+        if separator and key in identity_keys and containers:
+            containers[-1][1][key] = value
+            continue
+        fields = line.split()
+        if len(fields) != 2:
+            raise ValueError('Cannot read the running public release; retain current release')
+        containers.append((fields[0], {}))
+    return containers
+
+
+def verify_release_identity(config, tag, identity_keys):
+    """Every running public container must be exactly the selected release."""
+    containers = running_release(config, identity_keys)
+    if not containers:
+        raise ReleaseIdentityDrift('No running public container; retain current release',
+                                   reason='no-running-container')
+    for image, identity in containers:
+        if image.rsplit(':', 1)[-1] != tag:
+            raise ReleaseIdentityDrift('Running public image is not the selected release; retain current release',
+                                       reason='image-mismatch')
+        if identity != dict.fromkeys(identity_keys, tag):
+            raise ReleaseIdentityDrift('Running public identity is not the selected release; retain current release',
+                                       reason='identity-mismatch')
+
+
 def verify_routing_overlap(config, desired_labels):
     """Traefik rejects duplicate named definitions when properties differ."""
     uuid = config['app_uuid']
@@ -267,6 +338,14 @@ def reconcile(config, call, state=source_state, apply=False):
     tag_pattern = source_image_tag_pattern(config)
     if not re.fullmatch(re.escape(config['image']) + ':' + tag_pattern, image):
         raise ValueError('Source image is outside the promoted immutable repository')
+    tag = image.rsplit(':', 1)[1]
+    identity_keys = source_identity_keys(config) if git_mode else ()
+    # An unpinned pipeline deploy builds the branch head at deployment time,
+    # while its release identity still names the commit it verified.
+    for key in identity_keys:
+        if env.get(key) != tag:
+            raise ReleaseIdentityDrift('Source release identity disagrees with its image; keep current public release',
+                                       reason='source-identity-missing' if env.get(key) is None else 'source-identity-mismatch')
     app_path = '/api/v1/applications/' + config['app_uuid']
     app = call('GET', app_path)
     allowed_build_packs = ('dockerfile',) if git_mode else ('dockerimage',)
@@ -315,7 +394,6 @@ def reconcile(config, call, state=source_state, apply=False):
     changed_health_check = desired_health_check != app.get('health_check_command')
     changed_limits = {key: value for key, value in config.get('resource_limits', {}).items()
                       if app.get(key) != value}
-    tag = image.rsplit(':', 1)[1]
     changed_image = app.get('git_commit_sha') != tag if git_mode else (
         app.get('docker_registry_image_tag') != tag or app.get('docker_registry_image_name') != config['image'])
     # Reconcile failed or interrupted deployments too, even when desired metadata
@@ -323,6 +401,8 @@ def reconcile(config, call, state=source_state, apply=False):
     last = deployments[0] if deployments else {}
     needs_retry = last.get('status') in ('failed', 'cancelled', 'cancelled-by-user')
     if not changed_env and not changed_image and not changed_labels and not changed_health_check and not changed_limits and not needs_retry:
+        if git_mode:
+            verify_release_identity(config, tag, identity_keys)
         return 'in-sync'
     if config.get('guard_routing_overlap'):
         verify_routing_overlap(config, base64.b64decode(desired_labels).decode())
@@ -342,7 +422,12 @@ def reconcile(config, call, state=source_state, apply=False):
         app_patch['health_check_command'] = desired_health_check
     if app_patch:
         call('PATCH', app_path, app_patch)
-    rolling_guard(call('GET', app_path), allowed_build_packs)
+    current = call('GET', app_path)
+    rolling_guard(current, allowed_build_packs)
+    # The deploy endpoint takes no commit: Coolify builds the application's pin.
+    if git_mode and current.get('git_commit_sha') != tag:
+        raise ReleaseIdentityDrift('Native build pin changed before deployment; keep current public release',
+                                   reason='pin-changed')
     call('POST', '/api/v1/deploy?uuid=' + config['app_uuid'])
     return 'deployed'
 
@@ -462,9 +547,18 @@ def main():
                 # a queued/in-progress deployment stops the remaining apps too.
                 if result in ('deployed', 'busy'):
                     break
-            except SourceUnavailable as error:
+            except (SourceUnavailable, ReleaseIdentityDrift) as error:
                 # Raised before any promotion writes. A broken private release
                 # must not starve later independent applications.
+                if isinstance(error, ReleaseIdentityDrift) and error.reason not in SOURCE_IDENTITY_REASONS:
+                    # A retained or absent public release needs an operator, and
+                    # only a changed build pin can follow the environment write.
+                    unavailable_since.pop(name, None)
+                    failed = True
+                    print(name + ': failed (' + failure_reason(error) + '); current public container retained.', file=sys.stderr, flush=True)
+                    if error.reason == 'pin-changed':
+                        break
+                    continue
                 entry = unavailable_since.get(name)
                 # New outage, a gap since it was last observed, or a clock that
                 # moved backwards: restart the window.
@@ -474,7 +568,10 @@ def main():
                 since = entry['since']
                 unavailable_since[name] = {'since': since, 'seen': now}
                 if args.state is not None and 0 <= now - since < SOURCE_UNAVAILABLE_GRACE_SECONDS:
-                    print(name + ': waiting (' + failure_reason(error) + '; source replacement in progress); current public container retained.', flush=True)
+                    progress = ('source replacement in progress' if isinstance(error, SourceUnavailable)
+                                else 'source identity disagrees with its image')
+                    print(name + ': waiting (' + failure_reason(error) + '; ' + progress
+                          + '); current public container retained.', flush=True)
                     continue
                 failed = True
                 print(name + ': failed (' + failure_reason(error) + '); current public container retained.', file=sys.stderr, flush=True)

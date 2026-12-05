@@ -81,7 +81,10 @@ Each minute the follower:
    `deploy-dev.yml` tags include the GitHub run ID, attempt, and full commit
    SHA; Relay and CMP use dated tags. For the website, require the healthy
    source's `dtc-website` image tag to be a full Git commit and pin the native
-   Dockerfile build to it.
+   Dockerfile build to it. The source's `SOURCE_COMMIT` and `SOURCE_SHA` must
+   both equal that commit, and every running public container must run and
+   declare it (see
+   [Website release identity](#website-release-identity-and-the-2026-12-05-drift)).
 3. Verifies the control-plane drain-hook checksum and refuses native settings
    that prevent health-gated rolling replacement.
 4. Skips queued/running deployments and makes no writes when already in sync.
@@ -568,3 +571,87 @@ and swap limits were restored to the previous 3/6 GiB without restarting it.
 Website remained on its existing healthy container. The installer now preserves
 an existing manifest by default; its regression exercises first install,
 upgrade with the AISHL override, backup, and explicit configuration update.
+
+### Website release identity and the 2026-12-05 drift
+
+Times are UTC; CET is one hour later. The staging Compose Application carries
+two independent identities. Coolify builds and tags the image from its own
+checkout and passes that commit as `SOURCE_COMMIT`. `deploy-coolify.yml`
+separately sets `SOURCE_SHA` and `VERSION` to the run's own commit, and
+`/health/ready` reports `SOURCE_SHA` as `source_sha`. The staging application
+is not pinned (`git_commit_sha=HEAD`), so Coolify resolves `main` when each
+deployment starts:
+
+- `queue_application_deployment` uses a requested commit, else the
+  application's `git_commit_sha`, else `HEAD`.
+- `HEAD` becomes `git ls-remote refs/heads/<branch>` at deployment time. A
+  commit is checked out exactly (`git fetch --depth=1 origin <commit>`, then
+  `git checkout <commit>`) and names the native image.
+- `POST /api/v1/deploy` takes no commit. The application pin is the only way
+  to select one.
+
+On 2026-12-05, `83c6a42d` was pushed at 17:50:50 and `71e2314d` at 17:54:35.
+Website run `47550207561` (83c) reached its deploy job at 17:59:50. It set
+`SOURCE_SHA=83c6a42d`, triggered staging deployment
+`7pqxmtdr5bsyqsm58qmcy5ah`, and passed its "dev serves" gate, which reads that
+same variable back. Coolify had built `main`'s head, so staging ran real
+`71e2314d` bytes. At 18:03:59 the follower promoted the healthy source image
+and copied its environment. Public container
+`nax9srpks6z7w1jgpebiuwuo-20261205T180359` therefore ran `71e2314d`
+(`scripts/render_courses_host_routing.py` sha256 `81c5ec08…`, the 71e file;
+83c has `e4273343…`) while reporting `source_sha=83c6a42d`. Run `47550558709`
+(71e) redeployed staging at 18:09:22 with one identity, and the follower
+followed at 18:13:47.
+
+The installed follower matched this repository. It trusted the image tag and
+never compared the declared identity with it. It now refuses these states
+before requesting a deployment, without printing values:
+
+| State | Reason in the failure line |
+| --- | --- |
+| `SOURCE_COMMIT` or `SOURCE_SHA` is absent on the healthy source container | `ReleaseIdentityDrift; …; source=source-identity-missing` |
+| Either differs from the source image tag | `source=source-identity-mismatch` |
+| A running public container's image tag is not the selected commit | `source=image-mismatch` |
+| A running public container's identity values are not the selected commit | `source=identity-mismatch` |
+| No public container is running | `source=no-running-container` |
+| The application pin moved between its update and the deploy request | `source=pin-changed` |
+
+A mixed source waits like a source replacement (`waiting`, exit 0) for up
+to 15 minutes from its first observation, because the pipeline's next run
+normally replaces it; today's was replaced after nine minutes. A source that
+stays mixed alerts. Later applications still reconcile. A drifted public
+release alerts at once and is never redeployed to clear the alert: Coolify can
+finish a deployment with the old container still running when its removal
+fails, and replacing a retained container needs an operator. The next coherent
+staging deployment is promoted normally. `source_identity_keys` in the
+manifest replaces the default keys (`SOURCE_COMMIT`, `SOURCE_SHA`).
+
+Verify one promoted release; every answer must name the same commit:
+
+```sh
+python3 ~/.local/lib/coolify-rolling-web/current/coolify-rolling-web.py --config ~/.config/coolify-rolling-web.json
+journalctl --user -u coolify-rolling-web.service -n 6
+curl -fsS https://prod.datatalks.club/health/ready | jq '{status, source_sha, version}'
+ssh contabo-a 'sudo docker ps --filter label=dtc.rolling-web.application=nax9srpks6z7w1jgpebiuwuo --format "{{.Image}} {{.Status}}"'
+# Image bytes against the expected source; nothing runs inside the container.
+ssh contabo-a 'c=$(sudo docker ps -q --filter label=dtc.rolling-web.application=nax9srpks6z7w1jgpebiuwuo); sudo docker cp "$c:/app/scripts/render_courses_host_routing.py" - | tar -xO | sha256sum'
+git -C <website-checkout> show <commit>:scripts/render_courses_host_routing.py | sha256sum
+```
+
+Deploy the guard in the normal order:
+
+1. `python3 -m unittest discover -s deployments/tests -p 'test_*rolling*.py' -v`
+2. Run the new revision without `--apply` against the installed manifest.
+   Every entry must say `in-sync`. This performs the new read-only checks on
+   the live host.
+3. From a merged clean revision, run `bash deployments/install-rolling-follower.sh`
+   without `--update-config`. The installed manifest has host overrides, and
+   the guard needs no manifest change. The timer uses the new `current` on its
+   next run. No public application is redeployed; only read-only checks were
+   added.
+4. Repeat step 2 and require no `coolify-rolling-web-failure.service` run.
+
+Staging still leads and production follows. The guard only refuses to let
+production follow a staging release whose verified identity is not the commit
+it runs. The pipeline should also pin its staging deployment to its own commit
+and gate on `SOURCE_COMMIT`; that change belongs to the website repository.

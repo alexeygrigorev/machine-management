@@ -205,14 +205,164 @@ class RollingTests(unittest.TestCase):
             '/api/v1/applications/native', '/api/v1/deploy?uuid=native'])
 
     def test_git_website_follows_only_the_healthy_source_commit(self):
-        config = {**self.config, 'image': 'dtc-website', 'rollout_mode': 'git-commit'}
-        self.app.update(build_pack='dockerfile', git_commit_sha='a' * 40)
-        state = lambda c: ('dtc-website:' + 'b' * 40, {'SECRET': 'private'})
+        config = self.git_website('a' * 40)
+        state = lambda c: ('dtc-website:' + 'b' * 40, self.agreeing_source('b' * 40))
+        self.public_identity('b' * 40)
         self.assertEqual(rolling.reconcile(config, self.call, state, True), 'deployed')
         self.assertEqual(self.writes[0][2], {'git_commit_sha': 'b' * 40})
         self.writes.clear()
-        self.assertEqual(rolling.reconcile(config, self.call, state, True), 'in-sync')
+        with patch.object(rolling.subprocess, 'check_output', return_value=self.running_public(
+                ('b' * 40, {'SOURCE_COMMIT': 'b' * 40, 'SOURCE_SHA': 'b' * 40}))):
+            self.assertEqual(rolling.reconcile(config, self.call, state, True), 'in-sync')
         self.assertEqual(self.writes, [])
+
+    # 2026-12-05 17:59Z: website run 47550207561 (83c6a42d) set the staging
+    # identity env to 83c and deployed without a commit pin. Coolify resolved
+    # main to 71e2314d, pushed four minutes later, so staging ran real 71e
+    # bytes while /health/ready reported the 83c the run had verified.
+    DRIFTED_SOURCE = {'SECRET': 'private',
+                      'SOURCE_COMMIT': '71e2314d5a9b0fb27843107d72d7ad258efc08c1',
+                      'SOURCE_SHA': '83c6a42d041f2fb5eba72004b8efb1807f9163d3',
+                      'VERSION': '20261205-175129-83c6a42'}
+
+    def git_website(self, pinned):
+        config = {**self.config, 'image': 'dtc-website', 'rollout_mode': 'git-commit', 'ssh_host': 'node'}
+        self.app.update(build_pack='dockerfile', git_commit_sha=pinned)
+        return config
+
+    def public_identity(self, commit):
+        self.env.extend([{'key': key, 'value': commit} for key in rolling.GIT_SOURCE_IDENTITY_KEYS])
+
+    @staticmethod
+    def agreeing_source(commit):
+        return {'SECRET': 'private', 'SOURCE_COMMIT': commit, 'SOURCE_SHA': commit}
+
+    @staticmethod
+    def running_public(*containers):
+        """Host output for running public containers: (image tag, identity env)."""
+        return ''.join('native:' + tag + ' 2026-12-05T18:15:24Z\n' + ''.join(
+            key + '=' + value + '\n' for key, value in identity.items())
+            for tag, identity in containers)
+
+    def refusal(self, config, state, reason):
+        """Reconcile must refuse before any write and name only the fixed reason."""
+        try:
+            rolling.reconcile(config, self.call, state, True)
+        except rolling.ReleaseIdentityDrift as error:
+            self.assertEqual(rolling.failure_reason(error),
+                             'ReleaseIdentityDrift; operation=reconcile; source=' + reason)
+        else:
+            self.fail('Drifted release was accepted')
+        # The retained release is never redeployed to clear the alert.
+        self.assertEqual(self.writes, [])
+
+    def test_20261205_drifted_staging_identity_is_not_promoted(self):
+        config = self.git_website('6d54f25e02c1493660a77bb6260dc0dd865bacf5')
+        state = lambda c: ('dtc-website:71e2314d5a9b0fb27843107d72d7ad258efc08c1', self.DRIFTED_SOURCE)
+        # Neither the 71e build nor the 83c identity reaches production.
+        self.refusal(config, state, 'source-identity-mismatch')
+
+    def test_source_without_declared_identity_is_not_promoted(self):
+        config = self.git_website('a' * 40)
+        state = lambda c: ('dtc-website:' + 'b' * 40, {'SECRET': 'private', 'SOURCE_COMMIT': 'b' * 40})
+        self.refusal(config, state, 'source-identity-missing')
+
+    def test_20261205_mixed_staging_source_waits_then_alerts_only_if_it_persists(self):
+        # The pipeline's next run replaced the mixed staging release after nine
+        # minutes. Alerting on every run of that window would only be noise.
+        config = {'applications': [{**self.config, 'name': name} for name in ('website', 'relay')],
+                  'assets': {}, 'base': 'local', 'token_file': 'private'}
+        grace = rolling.SOURCE_UNAVAILABLE_GRACE_SECONDS
+
+        def polls(app, api, apply):
+            if app['name'] == 'website':
+                raise rolling.ReleaseIdentityDrift('private 83c6a42d', reason='source-identity-mismatch')
+            return 'in-sync'
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'source.json'
+            result, stdout, stderr = self.run_with_state(config, path, polls, 1000.0)
+            self.assertEqual((result, stderr), (0, ''))
+            self.assertIn('website: waiting (ReleaseIdentityDrift; operation=main; '
+                          'source=source-identity-mismatch; source identity disagrees with its image); '
+                          'current public container retained.', stdout)
+            self.assertIn('relay: in-sync', stdout)
+            self.assertNotIn('private 83c6a42d', stdout)
+            self.assertEqual(json.loads(path.read_text()), {'website': {'since': 1000.0, 'seen': 1000.0}})
+            # Polled each minute: first-seen is kept.
+            for minute in range(1, grace // 60):
+                result, _, _ = self.run_with_state(config, path, polls, 1000.0 + 60 * minute)
+                self.assertEqual(result, 0)
+            # A staging release that keeps another identity than it runs is failed.
+            result, stdout, stderr = self.run_with_state(config, path, polls, 1000.0 + grace)
+            self.assertEqual(result, 1)
+            self.assertIn('website: failed (ReleaseIdentityDrift; operation=main; '
+                          'source=source-identity-mismatch); current public container retained.', stderr)
+            self.assertIn('relay: in-sync', stdout)
+            result, stdout, stderr = self.run_with_state(config, path, ['deployed', 'in-sync'], 1000.0 + grace + 60)
+            self.assertEqual((result, stdout, stderr), (0, 'website: deployed\n', ''))
+            self.assertEqual(json.loads(path.read_text()), {})
+
+    def test_running_public_release_must_be_the_selected_commit(self):
+        commit = 'b' * 40
+        config = self.git_website(commit)
+        self.public_identity(commit)
+        state = lambda c: ('dtc-website:' + commit, self.agreeing_source(commit))
+        agree = {'SOURCE_COMMIT': commit, 'SOURCE_SHA': commit}
+        with patch.object(rolling.subprocess, 'check_output', return_value=self.running_public((commit, agree))):
+            self.assertEqual(rolling.reconcile(config, self.call, state, True), 'in-sync')
+        drifted = [(),
+                   (('a' * 40, {'SOURCE_COMMIT': 'a' * 40, 'SOURCE_SHA': 'a' * 40}),),
+                   # The retained 20261205T180359 container: 71e image, 83c identity.
+                   (('b' * 40, {'SOURCE_COMMIT': 'b' * 40, 'SOURCE_SHA': self.DRIFTED_SOURCE['SOURCE_SHA']}),),
+                   ((commit, agree), ('a' * 40, {'SOURCE_COMMIT': 'a' * 40, 'SOURCE_SHA': 'a' * 40}))]
+        for containers in drifted:
+            with self.subTest(containers=containers):
+                with patch.object(rolling.subprocess, 'check_output', return_value=self.running_public(*containers)):
+                    with self.assertRaises(rolling.ReleaseIdentityDrift):
+                        rolling.reconcile(config, self.call, state, True)
+                self.assertEqual(self.writes, [])
+
+    def test_native_build_pin_is_rechecked_before_deployment(self):
+        config = self.git_website('a' * 40)
+        state = lambda c: ('dtc-website:' + 'b' * 40, self.agreeing_source('b' * 40))
+
+        def repinned(method, path, data=None):
+            # Another operator moves the native pin between PATCH and deploy.
+            result = self.call(method, path, data)
+            if method == 'PATCH' and path.endswith('/native'):
+                self.app.update(git_commit_sha='c' * 40)
+            return result
+
+        try:
+            rolling.reconcile(config, repinned, state, True)
+        except rolling.ReleaseIdentityDrift as error:
+            self.assertEqual(rolling.failure_reason(error),
+                             'ReleaseIdentityDrift; operation=reconcile; source=pin-changed')
+        else:
+            self.fail('A moved build pin requested a deployment')
+        self.assertFalse(any(method == 'POST' for method, _, _ in self.writes))
+
+    def test_main_alerts_at_once_on_drifted_public_release(self):
+        config = {'applications': [{'name': 'website'}, {'name': 'later'}],
+                  'assets': {}, 'base': 'local', 'token_file': 'private'}
+        retained = ['identity-mismatch', 'image-mismatch', 'no-running-container']
+        for reason, stdout_text, count in [(r, 'later: in-sync\n', 2) for r in retained] + [('pin-changed', '', 1)]:
+            with self.subTest(reason=reason):
+                drift = rolling.ReleaseIdentityDrift('private API body 83c6a42d', reason=reason)
+                stdout, stderr = io.StringIO(), io.StringIO()
+                with patch.object(rolling.sys, 'argv', ['follower', '--config', 'config', '--apply']), \
+                        patch.object(rolling.Path, 'read_text', side_effect=[json.dumps(config), 'token']), \
+                        patch.object(rolling, 'verify_control_plane'), \
+                        patch.object(rolling, 'verify_host_assets'), \
+                        patch.object(rolling, 'active_rollout', return_value=None), \
+                        patch.object(rolling, 'reconcile', side_effect=[drift, 'in-sync']) as reconcile, \
+                        redirect_stdout(stdout), redirect_stderr(stderr):
+                    self.assertEqual(rolling.main(), 1)
+                self.assertEqual(reconcile.call_count, count)
+                self.assertEqual(stdout.getvalue(), stdout_text)
+                self.assertEqual(stderr.getvalue(), 'website: failed (ReleaseIdentityDrift; operation=main; '
+                                 'source=' + reason + '); current public container retained.\n')
 
     def test_git_website_rejects_a_mutable_source_tag(self):
         config = {**self.config, 'image': 'dtc-website', 'rollout_mode': 'git-commit'}
@@ -243,14 +393,14 @@ class RollingTests(unittest.TestCase):
         self.assertEqual(json.loads(env['ROLLING_ORIGINAL_COMMAND']), ['web'])
 
     def test_failed_compose_source_retains_public_then_follows_healthy_release(self):
-        config = {**self.config, 'image': 'dtc-website', 'rollout_mode': 'git-commit',
-                  'source_container_prefix': 'web-source-', 'ssh_host': 'node'}
-        self.app.update(build_pack='dockerfile', git_commit_sha='a' * 40)
+        config = {**self.git_website('a' * 40), 'source_container_prefix': 'web-source-'}
         self.env.extend([{'key': 'ROLLING_ORIGINAL_ENTRYPOINT', 'value': ''},
                          {'key': 'ROLLING_ORIGINAL_COMMAND', 'value': '["web"]'}])
+        self.public_identity('b' * 40)
         container = {'Created': '2', 'State': {'Health': {'Status': 'unhealthy'}},
                      'Config': {'Image': 'dtc-website:' + 'b' * 40,
-                                'Env': ['SECRET=private'], 'Cmd': ['web']}}
+                                'Env': ['SECRET=private', 'SOURCE_COMMIT=' + 'b' * 40, 'SOURCE_SHA=' + 'b' * 40],
+                                'Cmd': ['web']}}
         with patch.object(rolling.subprocess, 'check_output', return_value='b' * 12), \
                 patch.object(rolling.subprocess, 'run', return_value=SimpleNamespace(returncode=0, stderr='', stdout=json.dumps([container]))):
             try:
@@ -262,7 +412,9 @@ class RollingTests(unittest.TestCase):
                 self.fail('Unhealthy source was accepted')
         self.assertEqual(self.writes, [])
         container['State']['Health']['Status'] = 'healthy'
-        with patch.object(rolling.subprocess, 'check_output', return_value='b' * 12), \
+        public = self.running_public(('b' * 40, {'SOURCE_COMMIT': 'b' * 40, 'SOURCE_SHA': 'b' * 40}))
+        host = lambda command, **kwargs: 'b' * 12 if '--filter name=' in command[-1] else public
+        with patch.object(rolling.subprocess, 'check_output', side_effect=host), \
                 patch.object(rolling.subprocess, 'run', return_value=SimpleNamespace(returncode=0, stderr='', stdout=json.dumps([container]))):
             self.assertEqual(rolling.reconcile(config, self.call, rolling.source_state, True), 'deployed')
             self.writes.clear()
@@ -501,6 +653,26 @@ class RollingTests(unittest.TestCase):
         self.assertEqual(rolling.failure_reason(error), 'SourceUnavailable; operation=unknown')
         self.assertEqual(rolling.failure_reason(rolling.SourceUnavailable('private', reason='no-running-container')),
                          'SourceUnavailable; operation=unknown; source=no-running-container')
+        drift = rolling.ReleaseIdentityDrift('83c6a42d secret body', reason='83c6a42d secret reason')
+        self.assertEqual(rolling.failure_reason(drift), 'ReleaseIdentityDrift; operation=unknown')
+
+    def test_running_release_reads_only_identity_values_on_the_host(self):
+        config = {**self.git_website('b' * 40), 'ssh_host': 'node'}
+        identity = {'SOURCE_COMMIT': 'b' * 40, 'SOURCE_SHA': 'b' * 40}
+        with patch.object(rolling.subprocess, 'check_output', return_value=self.running_public(('b' * 40, identity))) as check:
+            self.assertEqual(rolling.running_release(config, rolling.GIT_SOURCE_IDENTITY_KEYS),
+                             [('native:' + 'b' * 40, identity)])
+        command = check.call_args.args[0][-1]
+        self.assertIn('--filter label=dtc.rolling-web.application=native', command)
+        self.assertIn('grep -E "^(SOURCE_COMMIT|SOURCE_SHA)="', command)
+        self.assertTrue(command.endswith('done; true'))
+        for keys in ([], ['SOURCE_SHA|cat'], 'x'):
+            with self.subTest(keys=keys):
+                with self.assertRaises(ValueError):
+                    rolling.source_identity_keys({'source_identity_keys': keys})
+        with patch.object(rolling.subprocess, 'check_output', return_value='unparsable host output\n'):
+            with self.assertRaisesRegex(ValueError, 'Cannot read the running public release'):
+                rolling.running_release(config, rolling.GIT_SOURCE_IDENTITY_KEYS)
 
     def test_failed_release_is_retried_instead_of_false_convergence(self):
         self.deployments = [{'status': 'failed'}]
