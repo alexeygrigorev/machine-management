@@ -1,0 +1,11 @@
+# Read-only Contabo apex/www origin TLS expiry & trust monitor — user-crontab entry for Hetzner.
+#
+# Connects directly to 169.58.119.163:443 with pinned SNI datatalks.club and
+# www.datatalks.club, verifies trusted CA chain + SANs, warns at <=21 days,
+# critical at <=10 days. Alerts via Relay `alerts` sender to dev@dtcdev.click.
+#
+# Install (once, as alexey — needs one-time sudo for /usr/local/sbin only):
+#   ./monitors/install-apex-origin-tls-check.sh
+
+CRON_TZ=Europe/Berlin
+15 6,18 * * * /usr/local/sbin/apex-origin-tls-check.sh >> /home/alexey/.local/state/apex-origin-tls-check/cron.log 2>&1
