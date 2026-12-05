@@ -176,8 +176,15 @@ python3 edge/origin-tls-enforce/ensure_apex_routes.py --rollback /data/coolify/p
 ```
 
 `verify_origin.py` verifies `datatalks.club` (`200`) and `www.datatalks.club`
-(`301`) over both HTTP and trusted origin-SNI HTTPS (`origin.website.datatalks.club`
-with forwarded `Host`), and confirms missing/wrong `X-Origin-Verify` headers
-return `403`. Public apex traffic remains on CloudFront → S3 until cutover
-(which also enables ACME HTTP-01 certificate issuance for `datatalks.club` and
-`www.datatalks.club`).
+(`301`) over HTTP, origin-SNI HTTPS (`origin.website.datatalks.club` with
+forwarded `Host`), **and** viewer-SNI HTTPS (`datatalks.club` /
+`www.datatalks.club` pinned to `169.58.119.163:443` with public CA trust), and
+confirms missing/wrong `X-Origin-Verify` headers return `403`.
+
+Because CloudFront `AllViewer` forwards viewer SNI (`datatalks.club` /
+`www.datatalks.club`) to `contabo-a` before DNS points to Contabo, Traefik's
+HTTP-01 resolver cannot issue the apex/www origin certificate in advance. Use
+`install_apex_cert.py` with an operator-coordinated DNS-01 certificate and
+`ensure_apex_routes.py --tls-mode file --apply`; see
+[APEX-TLS-RUNBOOK.md](APEX-TLS-RUNBOOK.md) for the root-safe installation,
+reload verification, rollback, and independent renewal plan.
