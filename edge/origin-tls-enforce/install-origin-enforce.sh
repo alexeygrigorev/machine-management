@@ -34,6 +34,8 @@ if [[ "$HOST" == "contabo-a" ]]; then
   valid "$V_WEB_DEV" || { echo "bad V_WEB_DEV charset" >&2; exit 2; }
   ENTRIES=("website|origin.website.datatalks.club|http-0-wodajblzizrjunwme3ossav3@docker|$V_WEB_PROD|$V_WEB_DEV|/health/ready"
            "websiteprod|prod.datatalks.club|http-0-wodajblzizrjunwme3ossav3@docker|$V_WEB_PROD||/health/ready"
+           "websiteapex|datatalks.club|http-0-wodajblzizrjunwme3ossav3@docker|$V_WEB_PROD||/health/ready"
+           "websitewww|www.datatalks.club|http-0-wodajblzizrjunwme3ossav3@docker|$V_WEB_PROD||/health/ready"
            "websitedev|dev.datatalks.club|http-0-wodajblzizrjunwme3ossav3@docker|$V_WEB_DEV||/health/ready")
   IP="169.58.119.163"
 elif [[ "$HOST" == "contabo-b" ]]; then

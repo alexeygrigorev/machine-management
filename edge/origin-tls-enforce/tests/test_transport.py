@@ -59,7 +59,7 @@ class TransportTests(unittest.TestCase):
 
     def test_probe_uses_trusted_sni_and_keeps_header_out_of_argv(self):
         with patch.object(transport.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "200", "")) as run:
-            self.assertEqual(transport.probe(self.scope, self.scope.viewer, header=self.header), "200")
+            self.assertEqual(transport.probe(self.scope, self.scope.viewer, header=self.header, host_header="datatalks.club"), "200")
         args = run.call_args.args[0]
         self.assertEqual(args[1], "--disable")  # Ignore .curlrc, including insecure/debug options.
         self.assertNotIn("-k", args)
@@ -67,6 +67,7 @@ class TransportTests(unittest.TestCase):
         self.assertIn(f"{self.scope.viewer}:443:{self.scope.ip}", args)
         self.assertNotIn(self.header, " ".join(args))
         self.assertIn(self.header, run.call_args.kwargs["input"])
+        self.assertIn('header = "Host: datatalks.club"', run.call_args.kwargs["input"])
 
     def test_viewer_sni_and_wrong_header_are_required(self):
         def result(scope, hostname, scheme="https", header=None):

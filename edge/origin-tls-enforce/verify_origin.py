@@ -104,12 +104,62 @@ PY"""
     print("PASS: contabo-a website-dev isolated backend and website_dev database verified")
 
 
+APEX_ALIASES = (
+    ("websiteapex", "datatalks.club", "200"),
+    ("websitewww", "www.datatalks.club", "301"),
+)
+
+
+def verify_website_apex_origin_routes():
+    cmd = """sudo python3 - <<'PY'
+import re, sys, yaml
+data = yaml.safe_load(open('/data/coolify/proxy/dynamic/origin-enforce.yml'))
+http_cfg = data.get('http', {})
+middlewares = http_cfg.get('middlewares', {})
+routers = http_cfg.get('routers', {})
+prod_tls = routers.get('origin-websiteprod-allow-tls', {})
+dev_tls = routers.get('origin-websitedev-allow-tls', {})
+prod_svc = prod_tls.get('service')
+dev_svc = dev_tls.get('service')
+if not prod_svc or not dev_svc or prod_svc == dev_svc:
+    sys.exit(1)
+for slug, host in (('websiteapex', 'datatalks.club'), ('websitewww', 'www.datatalks.club')):
+    if f'origin-{slug}-deny' not in middlewares:
+        sys.exit(1)
+    for suffix in ('allow-http', 'allow-tls', 'deny-http', 'deny-tls'):
+        r = routers.get(f'origin-{slug}-{suffix}')
+        if not r or r.get('service') != prod_svc:
+            sys.exit(1)
+        if f'Host(`{host}`)' not in r.get('rule', ''):
+            sys.exit(1)
+rule = prod_tls.get('rule', '')
+m = re.search(r"Header\\(`X-Origin-Verify`,\\s*`([A-Za-z0-9_=-]{16,128})`\\)", rule)
+if not m:
+    sys.exit(1)
+print(m.group(1))
+PY"""
+    header = ssh("contabo-a", cmd)
+    if not re.fullmatch(r"[A-Za-z0-9_=-]{16,128}", header):
+        raise Refused("missing or unsupported production origin verification header")
+    scope = ORIGINS[0]
+    for _, host, expected_status in APEX_ALIASES:
+        for scheme in ("http", "https"):
+            for value in (None, "invalid-origin-verification-value"):
+                if probe(scope, scope.domain, scheme, value, host_header=host) != "403":
+                    raise Refused(f"{host} {scheme} missing/wrong header was not denied")
+            status = probe(scope, scope.domain, scheme, header, host_header=host)
+            if status != expected_status:
+                raise Refused(f"{host} {scheme} authenticated readiness expected {expected_status}, got {status}")
+    print("PASS: contabo-a guarded HTTP/HTTPS origin routes verified for datatalks.club and www.datatalks.club")
+
+
 def verify():
     guard = ssh("contabo-a", "sudo test ! -f /data/coolify/proxy/dynamic/dev-route-guard.yml || printf present") == "present"
     if guard:
         raise Refused("dev-route-guard.yml is still present on contabo-a")
 
     verify_dev_isolation()
+    verify_website_apex_origin_routes()
 
     for scope in ORIGINS:
         protocol, header = origin_state(scope)

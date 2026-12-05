@@ -155,3 +155,29 @@ changes are part of these procedures.
 
 Header values remain private: installed enforcement files are root-owned mode
 0600; AWS responses and response bodies are never printed by the verifiers.
+
+## Apex and www production origin routes
+
+Before switching `datatalks.club` and `www.datatalks.club` CloudFront aliases to
+the new website origin (`origin.website.datatalks.club`, `https-only` with
+viewer `Host` forwarding), `contabo-a` `/data/coolify/proxy/dynamic/origin-enforce.yml`
+must include guarded HTTP and TLS routers (`origin-websiteapex-*` and
+`origin-websitewww-*`, priority 200 allow / 150 deny) targeting the same
+production service and `X-Origin-Verify` credentials as `origin-websiteprod-*`.
+
+Use `ensure_apex_routes.py` to validate in a local canary, apply atomically on
+`contabo-a` with a timestamped `0600` backup and automatic rollback, or roll
+back explicitly:
+
+```sh
+python3 edge/origin-tls-enforce/ensure_apex_routes.py --canary-file /path/to/canary.yml
+python3 edge/origin-tls-enforce/ensure_apex_routes.py --apply
+python3 edge/origin-tls-enforce/ensure_apex_routes.py --rollback /data/coolify/proxy/dynamic/origin-enforce.yml.bak-apex-<TIMESTAMP>
+```
+
+`verify_origin.py` verifies `datatalks.club` (`200`) and `www.datatalks.club`
+(`301`) over both HTTP and trusted origin-SNI HTTPS (`origin.website.datatalks.club`
+with forwarded `Host`), and confirms missing/wrong `X-Origin-Verify` headers
+return `403`. Public apex traffic remains on CloudFront → S3 until cutover
+(which also enables ACME HTTP-01 certificate issuance for `datatalks.club` and
+`www.datatalks.club`).

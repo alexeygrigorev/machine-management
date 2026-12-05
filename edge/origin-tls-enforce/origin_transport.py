@@ -72,8 +72,9 @@ def config_origin(snapshot, scope):
     return config, origin, headers[0]
 
 
-def probe(scope, hostname, scheme="https", header=None, public=False, path=None):
-    # Validate trust, expiry and SAN; use hostname for both SNI and Host.
+def probe(scope, hostname, scheme="https", header=None, public=False, path=None, host_header=None):
+    # Validate trust, expiry and SAN; use hostname for both SNI and Host unless
+    # host_header overrides the HTTP Host header (e.g. CloudFront viewer Host forwarding).
     # Pin viewer names to the origin, rather than accidentally probing the CDN.
     # Sensitive headers go through stdin, never process arguments.
     args = ["curl", "--disable", "--silent", "--noproxy", "*", "--max-time", "12",
@@ -83,10 +84,14 @@ def probe(scope, hostname, scheme="https", header=None, public=False, path=None)
         args += ["--resolve", f"{hostname}:{port}:{scope.ip}"]
     args += [f"{scheme}://{hostname}{path if path is not None else scope.path}"]
     config = ""
+    if host_header is not None:
+        if not re.fullmatch(r"[A-Za-z0-9.-]+", host_header):
+            raise Refused("unsupported host header")
+        config += f'header = "Host: {host_header}"\n'
     if header is not None:
         if not re.fullmatch(r"[A-Za-z0-9_=-]{16,128}", header):
             raise Refused("unsupported verification header")
-        config = f'header = "X-Origin-Verify: {header}"\n'
+        config += f'header = "X-Origin-Verify: {header}"\n'
     result = subprocess.run(args, input=config, capture_output=True, text=True, timeout=15)
     if result.returncode:
         raise Refused(f"{hostname} {scheme} connection/certificate validation failed (curl {result.returncode})")
