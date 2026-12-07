@@ -13,7 +13,7 @@ trap 'rm -rf "$TMP"' EXIT
 PASS=0; FAILN=0
 pass() { PASS=$((PASS+1)); echo "PASS: $1"; }
 fail() { FAILN=$((FAILN+1)); echo "FAIL: $1"; }
-check() { local d="$1"; shift; if "$@"; then pass "$d"; else fail "$d"; fi; }
+check() { local d="$1"; shift; if "$@"; then pass "$d"; else fail "$d"; echo "   got: $*"; fi; }
 
 # ---------------------------------------------------------------- gate unit
 gate() { # runs a snippet with the gate sourced; STATE_DIR=$G
@@ -211,11 +211,17 @@ subj="$(sed -n 's/^Subject: //p' | head -1)"
 while [[ $# -gt 0 && "$1" != -- ]]; do shift; done; shift
 for to in "$@"; do printf 'RELAY_SUBJECT: %s\nRELAY_TO: %s\n---\n' "$subj" "$to" >> "$STUB_MAIL"; done
 EOF
-chmod +x "$B/msmtp"
+# ssh stub: the node is reachable with a fresh completed run (an empty
+# DEADMAN_HOSTS would fall back to the real default hosts).
+cat > "$B/ssh" <<'EOF2'
+#!/usr/bin/env bash
+echo "$(/bin/date -u -d '60 seconds ago' '+%Y-%m-%dT%H:%M:%SZ') ALL_OK"
+EOF2
+chmod +x "$B/msmtp" "$B/ssh"
 dm() { # dir now ready-mode
   local d="$1"; mkdir -p "$d"; touch "$d/mail"
   HOME="$d/home" CONTABO_DEADMAN_ENV_FILE=/nonexistent STATE_DIR="$d" LOCK_FILE="$d/lock" LOG_FILE="$d/cron.log" \
-    DEADMAN_HOSTS='' LATENCY_PROBES='' LATENCY_PUSH_ENABLED=0 \
+    DEADMAN_HOSTS=stubnode DEADMAN_MAX_LOG_AGE_SEC=999999999 LATENCY_PROBES='' LATENCY_PUSH_ENABLED=0 \
     ALERT_TO=dev@invalid.test ALERT_OPS_TO=dev@invalid.test LATENCY_ALERT_TO=dev@invalid.test \
     DEADMAN_URLS='website_ready=https://ready.test/health/ready::"status":"ready"' \
     MONITOR_RESOLVE_CMD="$TMP/resolve-ok" DIGEST_SCRIPT=/nonexistent \
