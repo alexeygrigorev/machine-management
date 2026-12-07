@@ -61,7 +61,7 @@ P4="$(curl -sk -o /dev/null -w "%{http_code}" -m 10 --resolve courses.datatalks.
 check "prod courses still serves" 200 "$P4"
 P5="$(curl -sk -o /dev/null -w "%{http_code}" -m 10 --resolve aishippinglabs.com:443:${B} https://aishippinglabs.com/ping || echo 000)"
 check "prod aisl still serves" 200 "$P5"
-P6="$(curl -sk -o /dev/null -w "%{http_code}" -m 10 https://prod.datatalks.club/health/ready || echo 000)"
+P6="$(curl -sk -o /dev/null -w "%{http_code}" -m 10 https://datatalks.club/health/ready || echo 000)"
 check "prod website still serves (via CF)" 200 "$P6"
 
 [[ "$fail" == "0" ]] && echo "ALL EDGE CHECKS GREEN" || { echo "EDGE CHECKS FAILED" >&2; exit 1; }

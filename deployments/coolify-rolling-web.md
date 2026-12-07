@@ -374,7 +374,7 @@ Use the checked-in acceptance runner for a fresh website replacement:
 ```sh
 flock -n /home/alexey/.local/state/coolify-rolling-web.lock \
   python3 deployments/verify-coolify-rolling.py --app website \
-  --url https://prod.datatalks.club/health/ready \
+  --url https://datatalks.club/health/ready \
   --output /home/alexey/tmp/rolling-acceptance-UNIQUE --deploy
 ```
 

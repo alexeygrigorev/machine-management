@@ -156,7 +156,8 @@ run_check "$TMP/long" good 1003601 0
 run_check "$TMP/long" good 1003901 0
 require test "$(mail_count "$TMP/long")" -eq 3
 require grep -q 'incident lasted 3901s' "$TMP/long/mail"
-pass 'hourly repeat reminder during a long incident; single RECOVERED reports total duration'
+require grep -q 'ESCALATION still failing (http-aishl)' "$TMP/long/mail"
+pass 'long incident: one ESCALATION after 30 min (no blind repeats); single RECOVERED reports total duration'
 
 run_check "$TMP/marker" wrong 1000000 0
 require test "$(mail_count "$TMP/marker")" -eq 1
