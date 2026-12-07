@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+# Drill-only Relay wrapper: real datamailer, --json so the Relay message id is
+# recorded; refuses any recipient other than dev@dtcdev.click.
+to=""; subj=""; prev=""
+for a in "$@"; do case "$prev" in --to) to="$a";; --subject) subj="$a";; esac; prev="$a"; done
+[[ "$to" == dev@dtcdev.click ]] || { echo "drill: refusing recipient '$to'" >&2; exit 64; }
+out="$(/usr/local/bin/datamailer "$@" --json)" && rc=0 || rc=$?
+printf '%s\t%s\t%s\trc=%s\t%s\n' "$(date -u +%FT%TZ)" "$to" "$subj" "$rc" "$(printf '%s' "$out" | tr -d '\n')" >> "$DRILL_DIR/message-ids.tsv"
+exit "$rc"
