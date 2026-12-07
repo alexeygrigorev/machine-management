@@ -45,7 +45,7 @@ for u in https://relay.datatalks.club/health/ \
          https://courses.datatalks.club/api/health/ \
          https://dev.courses.datatalks.club/ping \
          https://datatalks.club/ \
-         https://prod.datatalks.club/; do
+         https://datatalks.club/health/ready; do
   echo -n "$u -> "
   curl -sS -o /dev/null -w '%{http_code} %{time_total}s\n' --max-time 20 "$u"
 done
@@ -62,7 +62,7 @@ while true; do
            https://courses.datatalks.club/api/health/ \
            https://dev.courses.datatalks.club/ping \
            https://datatalks.club/ \
-           https://prod.datatalks.club/; do
+           https://datatalks.club/health/ready; do
     printf '%s ' "$(curl -sS -o /dev/null -w '%{http_code}' --max-time 15 "$u")"
   done
   echo

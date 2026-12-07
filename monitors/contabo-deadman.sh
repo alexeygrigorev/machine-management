@@ -73,7 +73,7 @@ DEADMAN_REMOTE_LOG="${DEADMAN_REMOTE_LOG:-/var/log/coolify-healthcheck.log}"
 DEADMAN_MAX_LOG_AGE_SEC="${DEADMAN_MAX_LOG_AGE_SEC:-600}"
 # External public probes, name=url[::marker] (marker is optional; if present,
 # body is lowercased + whitespace-stripped before fixed-string match).
-DEADMAN_URLS="${DEADMAN_URLS:-courses_api=https://courses.datatalks.club/api/health/::\"status\":\"ok\" website_ready=https://prod.datatalks.club/health/ready::\"status\":\"ready\" relay_health=https://relay.datatalks.club/health/::\"service\":\"relay\" aishl_ping=https://aishippinglabs.com/ping}"
+DEADMAN_URLS="${DEADMAN_URLS:-courses_api=https://courses.datatalks.club/api/health/::\"status\":\"ok\" website_ready=https://datatalks.club/health/ready::\"status\":\"ready\" relay_health=https://relay.datatalks.club/health/::\"service\":\"relay\" aishl_ping=https://aishippinglabs.com/ping}"
 HTTP_TIMEOUT="${HTTP_TIMEOUT:-15}"
 DEADMAN_HTTP_TIMEOUT="${DEADMAN_HTTP_TIMEOUT:-8}"
 DEADMAN_HTTP_RETRIES="${DEADMAN_HTTP_RETRIES:-0}"
@@ -201,15 +201,23 @@ send_alert() {
   fi
   local is_recovery=0
   [[ "$subject" == RECOVERED* ]] && is_recovery=1
-  if [[ "$is_recovery" -eq 0 && "$last_status" == "FAIL" ]]; then
+  # gated=1: prod FAIL decided by incident-gate.sh alone (a changed failure
+  # reason must never be swallowed by the per-check repeat timer, dd66c01a);
+  # gated=2: dev/staging; gated=0: recovery/override/latency/misconfig.
+  local gated=0
+  if [[ "$is_recovery" -eq 0 && -z "$to_override" && "$name" != latency-* && "$name" != misconfig-* ]]; then
+    gated=1
+    [[ "$(incident_class "$name")" == dev ]] && gated=2
+  fi
+  if [[ "$is_recovery" -eq 0 && "$last_status" == "FAIL" && "$gated" -ne 1 && "$name" != misconfig-* ]]; then
     local elapsed_min=$(( (NOW - last_alert) / 60 ))
     if [[ "$elapsed_min" -lt "$ALERT_REPEAT_MIN" ]]; then
       SEND_ALERT_DELIVERED=1
       return 0
     fi
   fi
-  if [[ "$is_recovery" -eq 0 && -z "$to_override" && "$name" != latency-* ]]; then
-    if [[ "$(incident_class "$name")" == dev ]]; then
+  if [[ "$gated" -ne 0 ]]; then
+    if [[ "$gated" -eq 2 ]]; then
       incident_dev_note "$name" "$subject" "$body"
       printf 'STATUS=FAIL\nLAST_ALERT=%s\n' "$NOW" > "$state_file"
       SEND_ALERT_DELIVERED=1
@@ -217,15 +225,23 @@ send_alert() {
     fi
     local svc verdict
     svc="$(incident_service "$name")"
-    verdict="$(incident_fail "$svc" "$name")"
-    if [[ "$verdict" != send ]]; then
-      log "HOLD check=${name}: part of service incident '${svc}' (one FAIL mail per incident)"
+    verdict="$(incident_fail "$svc" "$name" "$body")"
+    if [[ "$verdict" == escalate* ]]; then
+      local note="${verdict#escalate }"
+      log "ESCALATE check=${name}: service incident '${svc}' ${note}"
+      subject="ESCALATION still failing"
+      body="ESCALATION: '${svc}' ${note}.
+The incident's FAIL mail went out earlier; this is not a new incident. Escalations are sent when the failure reason changes or the incident is older than $(( INCIDENT_ESCALATE_AFTER_SEC / 60 )) min, at most every $(( INCIDENT_ESCALATE_EVERY_SEC / 60 )) min. One RECOVERED follows after 5 min green.
+${body}"
+    elif [[ "$verdict" != send ]]; then
+      log "HOLD check=${name}: part of service incident '${svc}' reason=$(incident_reason_sig "$body") (one FAIL mail per incident; new reasons escalate)"
       printf 'STATUS=FAIL\nLAST_ALERT=0\n' > "$state_file"
       SEND_ALERT_DELIVERED=1
       return 0
-    fi
-    body="Incident: '${svc}' (first failing check: ${name}). Sibling checks fail into this incident without extra mail; one RECOVERED follows after 5 min green.
+    else
+      body="Incident: '${svc}' (first failing check: ${name}). Sibling checks fail into this incident without extra mail; a changed failure reason or an incident older than $(( INCIDENT_ESCALATE_AFTER_SEC / 60 )) min sends one ESCALATION (at most hourly); one RECOVERED follows after 5 min green.
 ${body}"
+    fi
   fi
   local full_subject="[contabo-deadman] ${subject} (${name})"
   local sent="no"
@@ -390,6 +406,12 @@ check_url() {
     fi
     [[ "${DEADMAN_HTTP_RETRY_SLEEP_SEC:-0}" != "0" ]] && sleep "$DEADMAN_HTTP_RETRY_SLEEP_SEC"
   done
+  if [[ "$rc" -ne 0 ]] && probe_resolution_failure "$rc" "$url"; then
+    rm -f "$body_file"
+    report_misconfig "$name" "$url" "$rc" "$code"
+    return
+  fi
+  monitor_misconfig_clear "$name"
   if [[ "$rc" -ne 0 ]]; then
     record_url_failure "$name" "External probe for '${1}' (${url}) failed: curl rc=${rc}."
     rm -f "$body_file"; return
@@ -405,6 +427,28 @@ check_url() {
     record_url_failure "$name" "External probe for '${1}' (${url}) returned HTTP ${code} but the expected marker was absent."
   fi
   rm -f "$body_file"
+}
+
+# report_misconfig <check> <url> <curl-rc> <detail>: the probe target does not
+# resolve (dd66c01a). Class monitor-misconfig: one mail per episode to ops,
+# and the check leaves any service incident (mark_ok), so a retired hostname
+# can neither open nor hold the incident that a real outage needs to page.
+report_misconfig() {
+  local name="$1" url="$2" rc="$3" detail="$4" host svc verdict since
+  host="$(_probe_url_host "$url")"
+  svc="$(incident_service "$name")"
+  detail="$(printf '%s' "$detail" | tr -d '\n' | head -c 200)"
+  log "MISCONFIG check=${name}: ${url} host '${host}' does not resolve (curl rc=${rc}: ${detail}); class=monitor-misconfig, service incident '${svc}' not opened"
+  mark_ok "$name"
+  verdict="$(monitor_misconfig "$name")"
+  if [[ "$verdict" == send ]]; then
+    since="$(monitor_misconfig_since "$name")"
+    send_alert "misconfig-${name}" "MONITOR-MISCONFIG" "Monitor misconfiguration (off-Contabo dead-man on $(hostname)): probe '${name}' cannot resolve '${host}' (${url}; curl rc=${rc}: ${detail}) since $(date -u -d "@${since}" '+%Y-%m-%dT%H:%M:%SZ' 2>/dev/null || echo "${since}").
+This probe is NOT watching service '${svc}' until its target is fixed (retired alias? typo? env file drift in ${ENV_FILE}?). It does not open or hold the '${svc}' service incident, so real failures from other probes still page.
+If '${host}' is supposed to exist, this can also be a real DNS outage: check 'dig ${host}'.
+Sent once per episode (class monitor-misconfig); no hourly repeats." "$ALERT_OPS_TO"
+  fi
+  FAILED=1
 }
 
 record_url_failure() {

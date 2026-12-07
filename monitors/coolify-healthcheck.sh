@@ -381,16 +381,24 @@ send_alert() {
   fi
   local is_recovery=0
   [[ "$subject" == RECOVERED* ]] && is_recovery=1
-  if [[ "$is_recovery" -eq 0 && "$last_status" == "FAIL" ]]; then
+  # gated=1: prod FAIL decided by incident-gate.sh (it alone rate-limits, so a
+  # new failure reason is never swallowed by the per-check repeat timer);
+  # gated=2: dev/staging; gated=0: recovery/WARN/drill/latency/misconfig.
+  local gated=0
+  if [[ "$is_recovery" -eq 0 && "$subject" != WARN* && "${DRILL_MODE:-0}" != "1" && "${TEST_MODE:-0}" != "1" \
+        && "$name" != *DRILL* && "$name" != *TEST* && "$name" != latency-* && "$name" != misconfig-* ]]; then
+    gated=1
+    [[ "$(incident_class "$name")" == dev ]] && gated=2
+  fi
+  if [[ "$is_recovery" -eq 0 && "$last_status" == "FAIL" && "$gated" -ne 1 && "$name" != misconfig-* ]]; then
     local elapsed_min=$(( (NOW - last_alert) / 60 ))
     if [[ "$elapsed_min" -lt "$ALERT_REPEAT_MIN" ]]; then
       SEND_ALERT_DELIVERED=1
       return 0  # still failing, recently alerted — dedupe
     fi
   fi
-  if [[ "$is_recovery" -eq 0 && "$subject" != WARN* && "${DRILL_MODE:-0}" != "1" && "${TEST_MODE:-0}" != "1" \
-        && "$name" != *DRILL* && "$name" != *TEST* && "$name" != latency-* ]]; then
-    if [[ "$(incident_class "$name")" == dev ]]; then
+  if [[ "$gated" -ne 0 ]]; then
+    if [[ "$gated" -eq 2 ]]; then
       incident_dev_note "$name" "$subject" "$body"
       printf 'STATUS=FAIL\nLAST_ALERT=%s\nFAIL_SINCE=%s\n' "$NOW" "${FAIL_SINCE:-$NOW}" > "$state_file"
       SEND_ALERT_DELIVERED=1
@@ -398,16 +406,24 @@ send_alert() {
     fi
     local svc verdict
     svc="$(incident_service "$name")"
-    verdict="$(incident_fail "$svc" "$name")"
-    if [[ "$verdict" != send ]]; then
-      log "HOLD check=${name}: part of service incident '${svc}' (one FAIL mail per incident; flap/duplicate held)"
+    verdict="$(incident_fail "$svc" "$name" "$body")"
+    if [[ "$verdict" == escalate* ]]; then
+      local note="${verdict#escalate }"
+      log "ESCALATE check=${name}: service incident '${svc}' ${note}"
+      subject="ESCALATION still failing"
+      body="ESCALATION: service '${svc}' ${note}.
+The incident's FAIL mail went out earlier; this is not a new incident. Escalations are sent when the failure reason changes or the incident is older than $(( INCIDENT_ESCALATE_AFTER_SEC / 60 )) min, at most every $(( INCIDENT_ESCALATE_EVERY_SEC / 60 )) min. One RECOVERED follows after 5 min green.
+${body}"
+    elif [[ "$verdict" != send ]]; then
+      log "HOLD check=${name}: part of service incident '${svc}' reason=$(incident_reason_sig "$body") (one FAIL mail per incident; new reasons escalate)"
       local fs="${FAIL_SINCE:-0}"; [[ "$last_status" == "FAIL" && "$fs" -gt 0 ]] || fs="$NOW"
       printf 'STATUS=FAIL\nLAST_ALERT=0\nFAIL_SINCE=%s\n' "$fs" > "$state_file"
       SEND_ALERT_DELIVERED=1
       return 0
-    fi
-    body="Incident: service '${svc}' (first failing check: ${name}). Sibling checks of this service fail into the same incident without extra mail; one RECOVERED follows after 5 min green.
+    else
+      body="Incident: service '${svc}' (first failing check: ${name}). Sibling checks of this service fail into the same incident without extra mail; a changed failure reason or an incident older than $(( INCIDENT_ESCALATE_AFTER_SEC / 60 )) min sends one ESCALATION (at most hourly); one RECOVERED follows after 5 min green.
 ${body}"
+    fi
   fi
   local full_subject="[coolify-healthcheck] ${subject} (${name})"
   local sent="no"
@@ -611,10 +627,36 @@ curl_http_code() {
   done
 }
 
+# report_misconfig <check> <url> <curl-rc> <detail>: the probe target does not
+# resolve (dd66c01a). Class monitor-misconfig: one mail per episode, and the
+# check is taken OUT of any service incident (mark_ok) so it can neither open
+# nor hold one — a retired hostname must never mask a real outage again.
+report_misconfig() {
+  local name="$1" url="$2" rc="$3" detail="$4" host svc verdict since
+  host="$(_probe_url_host "$url")"
+  svc="$(incident_service "$name")"
+  log "MISCONFIG check=${name}: ${url} host '${host}' does not resolve (curl rc=${rc}: ${detail}); class=monitor-misconfig, service incident '${svc}' not opened"
+  mark_ok "$name"
+  verdict="$(monitor_misconfig "$name")"
+  if [[ "$verdict" == send ]]; then
+    since="$(monitor_misconfig_since "$name")"
+    send_alert "misconfig-${name}" "MONITOR-MISCONFIG" "Monitor misconfiguration on $(hostname): probe '${name}' cannot resolve '${host}' (${url}; curl rc=${rc}: ${detail}) since $(date -u -d "@${since}" '+%Y-%m-%dT%H:%M:%SZ' 2>/dev/null || echo "${since}").
+This probe is NOT watching service '${svc}' until its target is fixed (retired alias? typo? env file drift?). It does not open or hold the '${svc}' service incident, so real failures from other probes still page.
+If '${host}' is supposed to exist, this can also be a real DNS outage: check 'dig ${host}'.
+Sent once per episode (class monitor-misconfig); no hourly repeats."
+  fi
+  FAILED=1
+}
+
 check_http() {
   # $1=name $2=url
   local name="http-${1}" url="$2" code rc
   code="$(curl_http_code "$url")" && rc=0 || rc=$?
+  if [[ "$rc" -ne 0 ]] && probe_resolution_failure "$rc" "$url"; then
+    report_misconfig "$name" "$url" "$rc" "$code"
+    return
+  fi
+  monitor_misconfig_clear "$name"
   if [[ "$rc" -ne 0 ]]; then
     log "FAIL check=${name}: curl ${url}: ${code}"
     send_alert "$name" "FAIL" "HTTP check failed for '${1}' (${url}): ${code}"
@@ -660,10 +702,17 @@ check_content() {
     detail="$(tr -d '
 ' <"$err") ${code:-000}"
     rm -f "$err"
+    if probe_resolution_failure "$rc" "$url"; then
+      rm -f "$body_file"
+      report_misconfig "$name" "$url" "$rc" "$detail"
+      return
+    fi
+    monitor_misconfig_clear "$name"
     log "FAIL check=${name}: curl ${url}: rc=${rc} detail='${detail}'"
     send_alert "$name" "FAIL" "Content check failed for '${1}' (${url}): curl rc=${rc}: ${detail}"
     FAILED=1; rm -f "$body_file"; return
   done
+  monitor_misconfig_clear "$name"
   if [[ ! "$code" =~ ^[23] ]]; then
     log "FAIL check=${name}: ${url} returned HTTP ${code} (want 2xx/3xx; marker not evaluated)"
     send_alert "$name" "FAIL" "Content check for '${1}' (${url}) returned status ${code}; marker '${marker}' not evaluated."
