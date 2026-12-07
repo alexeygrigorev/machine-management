@@ -568,3 +568,16 @@ and swap limits were restored to the previous 3/6 GiB without restarting it.
 Website remained on its existing healthy container. The installer now preserves
 an existing manifest by default; its regression exercises first install,
 upgrade with the AISHL override, backup, and explicit configuration update.
+
+## GitHub API budget (github-green-main sources)
+
+The `github-green-main` source polls every minute with the operator's `gh`
+token, which shares one 5000/h core budget with `gha-runner-monitor.sh` and
+every agent session. On 2026-12-07 that budget hit 0 every hour and the
+follower failed with `operation=_gh_cli` (b5b1d794). The follower now keeps
+`~/.local/state/coolify-rolling-web-github-<name>.json` (override with
+`github_cache_file`): the runs list is fetched with `If-None-Match` (a 304
+does not count against the limit) and each completed run's resolution
+(version + digest, or rejected for failed core gates) is cached, so an
+unchanged `main` costs no counted calls. Delete the file to force a full
+re-resolve.

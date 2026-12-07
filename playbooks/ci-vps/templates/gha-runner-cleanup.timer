@@ -1,9 +1,9 @@
 [Unit]
-Description=Run GitHub Actions runner workdir cleanup every 6 hours
+Description=Run GitHub Actions runner cleanup and rootless docker prune hourly
 
 [Timer]
 OnBootSec=10min
-OnUnitActiveSec=6h
+OnUnitActiveSec=1h
 Persistent=true
 
 [Install]

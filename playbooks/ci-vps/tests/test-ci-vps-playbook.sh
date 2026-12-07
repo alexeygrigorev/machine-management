@@ -19,7 +19,7 @@ grep -q '^Restart=always$' "${PLAYBOOK_DIR}/templates/20-resilience.conf" || fai
 grep -q '^MemoryHigh=__MEMORY_HIGH__$' "${PLAYBOOK_DIR}/templates/20-resilience.conf" || fail "20-resilience.conf missing MemoryHigh placeholder"
 grep -q '^MemoryMax=__MEMORY_MAX__$' "${PLAYBOOK_DIR}/templates/20-resilience.conf" || fail "20-resilience.conf missing MemoryMax placeholder"
 grep -q '^ExecStart=/usr/local/sbin/gha-runner-cleanup.sh$' "${PLAYBOOK_DIR}/templates/gha-runner-cleanup.service" || fail "cleanup service missing ExecStart"
-grep -q '^OnUnitActiveSec=6h$' "${PLAYBOOK_DIR}/templates/gha-runner-cleanup.timer" || fail "cleanup timer missing OnUnitActiveSec=6h"
+grep -q '^OnUnitActiveSec=1h$' "${PLAYBOOK_DIR}/templates/gha-runner-cleanup.timer" || fail "cleanup timer missing OnUnitActiveSec=1h"
 pass "template checks"
 
 # 3. --help exits 0 and prints usage

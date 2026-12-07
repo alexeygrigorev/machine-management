@@ -195,14 +195,124 @@ def _gh_cli(args):
     return subprocess.check_output(['gh', *args], text=True, stderr=subprocess.DEVNULL, timeout=30)
 
 
-def github_green_source_state(config, gh_runner=_gh_cli):
-    """Return the newest green main image & env without following unverified staging."""
+_HTTP_STATUS_RE = re.compile(r'^HTTP/[0-9.]+ (\d{3})')
+GITHUB_CACHE_MAX_RUNS = 60
+
+
+def _split_http_response(text):
+    """Split `gh api -i` output into (status, headers, body)."""
+    head, sep, body = text.replace('\r\n', '\n').partition('\n\n')
+    lines = head.split('\n')
+    m = _HTTP_STATUS_RE.match(lines[0] if lines else '')
+    status = int(m.group(1)) if m else 0
+    headers = {}
+    for line in lines[1:]:
+        key, _, value = line.partition(':')
+        headers[key.strip().lower()] = value.strip()
+    return status, headers, body if sep else ''
+
+
+def _load_github_cache(path):
+    if path is None:
+        return {}
+    try:
+        data = json.loads(Path(path).read_text())
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _save_github_cache(path, data):
+    if path is None:
+        return
+    path = Path(path)
+    resolved = data.get('resolved') or {}
+    if len(resolved) > GITHUB_CACHE_MAX_RUNS:
+        keep = sorted(resolved, key=lambda k: int(k) if k.isdigit() else 0)[-GITHUB_CACHE_MAX_RUNS:]
+        data['resolved'] = {k: resolved[k] for k in keep}
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd, temporary = tempfile.mkstemp(dir=path.parent, prefix='.' + path.name + '.')
+        with os.fdopen(fd, 'w') as handle:
+            json.dump(data, handle)
+        os.replace(temporary, path)
+    except OSError:
+        pass
+
+
+def _github_runs_conditional(gh_runner, path, cache):
+    """Fetch the runs list with If-None-Match; a 304 is free of rate limit.
+
+    Returns (raw_json, unchanged).
+    """
+    etag = cache.get('etag')
+    body = cache.get('runs_raw')
+    if not etag or not body:
+        out = gh_runner(['api', '-i', path])
+        status, headers, raw = _split_http_response(out)
+        if status != 200:
+            raise subprocess.CalledProcessError(1, 'gh api')
+        cache['etag'] = headers.get('etag') or ''
+        cache['runs_raw'] = raw
+        return raw, False
+    try:
+        out = gh_runner(['api', '-i', '-H', 'If-None-Match: ' + etag, path])
+    except subprocess.CalledProcessError as error:
+        status, _, _ = _split_http_response(error.output or '')
+        if status == 304:
+            return body, True
+        raise
+    status, headers, raw = _split_http_response(out)
+    if status == 304:
+        return body, True
+    if status != 200:
+        raise subprocess.CalledProcessError(1, 'gh api')
+    cache['etag'] = headers.get('etag') or ''
+    cache['runs_raw'] = raw
+    return raw, False
+
+
+def github_green_source_state(config, gh_runner=_gh_cli, cache_path=None):
+    """Return the newest green main image & env without following unverified staging.
+
+    With cache_path, the runs list is a conditional request and each completed
+    run's resolution (immutable once completed) is cached, so an unchanged
+    main costs no counted GitHub API calls (b5b1d794: the per-minute poll and
+    artifact/log downloads exhausted the shared 5000/h budget).
+    """
     repo = config['github_repository']
     workflow = config.get('github_workflow', 'deploy-coolify.yml')
     if not re.fullmatch(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+', repo) or not re.fullmatch(r'[A-Za-z0-9_.-]+', workflow):
         raise ValueError('Invalid GitHub repository or workflow identifier')
-    raw = gh_runner(['api', f'repos/{repo}/actions/workflows/{workflow}/runs?branch=main&status=completed&per_page=10'])
-    runs = json.loads(raw or '{}').get('workflow_runs') or []
+    runs_path = f'repos/{repo}/actions/workflows/{workflow}/runs?branch=main&status=completed&per_page=10'
+    cache = _load_github_cache(cache_path)
+    if cache.get('runs_path') != runs_path:
+        cache = {'runs_path': runs_path}
+    if cache_path is None:
+        raw = gh_runner(['api', runs_path])
+        unchanged = False
+    else:
+        raw, unchanged = _github_runs_conditional(gh_runner, runs_path, cache)
+    cached_result = cache.get('result')
+    if unchanged and isinstance(cached_result, list) and len(cached_result) == 2:
+        env = dict(cached_result[1])
+        env.update(config.get('environment', {}))
+        return cached_result[0], env
+    resolved = cache.setdefault('resolved', {})
+    try:
+        result = _github_green_from_runs(config, repo, json.loads(raw or '{}').get('workflow_runs') or [],
+                                         gh_runner, resolved)
+    except SourceUnavailable:
+        cache.pop('result', None)
+        _save_github_cache(cache_path, cache)
+        raise
+    image, env = result
+    cache['result'] = [image, {k: env[k] for k in ('VERSION', 'SOURCE_SHA', 'IMAGE_DIGEST')}]
+    _save_github_cache(cache_path, cache)
+    return result
+
+
+def _github_green_from_runs(config, repo, runs, gh_runner, resolved):
     for run in runs:
         conclusion = str(run.get('conclusion') or '')
         if conclusion not in ('success', 'failure'):
@@ -211,6 +321,14 @@ def github_green_source_state(config, gh_runner=_gh_cli):
         head_sha = str(run.get('head_sha') or '')
         if not run_id or not re.fullmatch(r'[a-f0-9]{40}', head_sha):
             continue
+        hit = resolved.get(run_id)
+        if hit == 'reject':
+            continue
+        if isinstance(hit, list) and len(hit) == 2:
+            version, digest = hit
+            env = {'VERSION': version, 'SOURCE_SHA': head_sha, 'IMAGE_DIGEST': digest}
+            env.update(config.get('environment', {}))
+            return f"{config['image']}:{version}", env
         version = ''
         digest = ''
         if conclusion == 'success':
@@ -234,6 +352,7 @@ def github_green_source_state(config, gh_runner=_gh_cli):
                 (j := by_name.get(name)) is not None and j.get('conclusion') == 'success'
                 for name in REQUIRED_CORE_GATE_JOB_NAMES
             ):
+                resolved[run_id] = 'reject'
                 continue
             for job_name in ('Build & Deploy Dev (<=1m)', 'deploy', 'build-and-push'):
                 job = by_name.get(job_name)
@@ -259,6 +378,7 @@ def github_green_source_state(config, gh_runner=_gh_cli):
             and version.endswith('-' + head_sha[:7])
             and re.fullmatch(r'sha256:[a-f0-9]{64}', digest)
         ):
+            resolved[run_id] = [version, digest]
             env = {'VERSION': version, 'SOURCE_SHA': head_sha, 'IMAGE_DIGEST': digest}
             env.update(config.get('environment', {}))
             return f"{config['image']}:{version}", env
@@ -267,7 +387,12 @@ def github_green_source_state(config, gh_runner=_gh_cli):
 
 def source_state(config):
     if config.get('source_kind') == 'github-green-main':
-        return github_green_source_state(config)
+        cache_path = config.get('github_cache_file')
+        if cache_path is None:
+            name = str(config.get('name', ''))
+            cache_path = (Path.home() / f'.local/state/coolify-rolling-web-github-{name}.json'
+                          if re.fullmatch(r'[A-Za-z0-9_.-]+', name) else None)
+        return github_green_source_state(config, cache_path=cache_path)
     uuid = config['source_uuid']
     if not re.fullmatch('[a-z0-9]+', uuid):
         raise ValueError('Invalid source identifier')

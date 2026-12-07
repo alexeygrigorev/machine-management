@@ -12,7 +12,8 @@
 #      Hetzner. Any inactive/failed runner triggers a loud FAIL alert and
 #      (when AUTO_RECOVER=1, default) automatic `systemctl start <unit>`.
 #   3. Root disk usage on contabo-ci and Hetzner: FAIL when used > 85%
-#      (DISK_MAX_USED_PCT, default 85).
+#      (DISK_MAX_USED_PCT, default 85, i.e. < 15% free); RECOVERED only at
+#      <= DISK_RECOVER_USED_PCT (default 80) — hysteresis.
 #   4. GitHub API repo-level runner status via `gh api`: every discovered
 #      runner must be online; any offline runner or API error fails loudly.
 #   5. GitHub Actions queue wait: any queued workflow run waiting longer than
@@ -49,6 +50,13 @@ RUNNER_BASE_DIR="${RUNNER_BASE_DIR:-/home/gha-runner/runners}"
 SSH_TIMEOUT="${SSH_TIMEOUT:-15}"
 
 DISK_MAX_USED_PCT="${DISK_MAX_USED_PCT:-85}"
+# Hysteresis: a disk FAIL only recovers once usage drops to <= this value,
+# so a host hovering around the threshold does not flap FAIL/RECOVERED.
+DISK_RECOVER_USED_PCT="${DISK_RECOVER_USED_PCT:-80}"
+# GitHub API part (2 calls per repo, ~26 repos) runs at most this often and
+# uses ETag conditional requests (304s do not count against the 5000/h core
+# budget shared with the website follower and agents; b5b1d794).
+GH_CHECK_INTERVAL_SEC="${GH_CHECK_INTERVAL_SEC:-600}"
 QUEUE_MAX_WAIT_SEC="${QUEUE_MAX_WAIT_SEC:-900}"
 # Ignore ancient zombie runs older than QUEUE_MAX_AGE_SEC (default 24h) that
 # GitHub left in status=queued with no jobs (e.g. historical uncancelled runs).
@@ -252,9 +260,11 @@ ${out}" || true
     log "FAIL check=${disk_key}: ${host} root disk ${disk_pct}% > ${DISK_MAX_USED_PCT}%"
     send_alert "$disk_key" "FAIL" "Runner host '${host}' root disk usage is ${disk_pct}% (threshold > ${DISK_MAX_USED_PCT}%). Check /home/gha-runner/runners/*/_work and run /usr/local/sbin/gha-runner-cleanup.sh." || true
     FAILED=1
+  elif [[ "$disk_pct" -gt "$DISK_RECOVER_USED_PCT" ]] && grep -qs '^STATUS=FAIL' "${STATE_DIR}/${disk_key}.state"; then
+    log "HOLD check=${disk_key}: ${host} root disk ${disk_pct}% still above recovery threshold ${DISK_RECOVER_USED_PCT}% (no alert, no recovery)"
   else
     log "OK check=${disk_key}: ${host} root disk ${disk_pct}% <= ${DISK_MAX_USED_PCT}%"
-    mark_ok "$disk_key" "Root disk on ${host} is ${disk_pct}% (<= ${DISK_MAX_USED_PCT}%)."
+    mark_ok "$disk_key" "Root disk on ${host} is ${disk_pct}% (<= ${DISK_RECOVER_USED_PCT}%)."
   fi
 
   # ---- systemd runner units check + auto-recovery ----
@@ -341,6 +351,15 @@ check_github_runners_and_queues() {
     return 1
   fi
 
+  local stamp="${STATE_DIR}/gh-check.last" last_check=0
+  [[ -f "$stamp" ]] && last_check="$(cat "$stamp" 2>/dev/null || echo 0)"
+  [[ "$last_check" =~ ^[0-9]+$ ]] || last_check=0
+  if [[ "$GH_CHECK_INTERVAL_SEC" -gt 0 && $(( NOW - last_check )) -ge 0 && $(( NOW - last_check )) -lt "$GH_CHECK_INTERVAL_SEC" ]]; then
+    log "SKIP check=${api_key}: last GitHub API check $(( NOW - last_check ))s ago (< ${GH_CHECK_INTERVAL_SEC}s)"
+    return 0
+  fi
+  echo "$NOW" > "$stamp"
+
   local inv_file
   inv_file="$(mktemp)"
   trap 'rm -f "${inv_file:-}"' RETURN
@@ -354,14 +373,62 @@ check_github_runners_and_queues() {
   fi
 
   local result
-  result="$(python3 - "$inv_file" "$GH_BIN" "$NOW" "$QUEUE_MAX_WAIT_SEC" "$QUEUE_MAX_AGE_SEC" <<'PY'
+  mkdir -p "${STATE_DIR}/gh-etag"
+  result="$(python3 - "$inv_file" "$GH_BIN" "$NOW" "$QUEUE_MAX_WAIT_SEC" "$QUEUE_MAX_AGE_SEC" "${STATE_DIR}/gh-etag" <<'PY'
 import datetime
+import hashlib
 import json
+import os
+import re
 import subprocess
 import sys
+from types import SimpleNamespace
 
 inv_path, gh_bin = sys.argv[1], sys.argv[2]
 now_s, max_wait_s, max_age_s = int(sys.argv[3]), int(sys.argv[4]), int(sys.argv[5])
+etag_dir = sys.argv[6]
+STATUS_RE = re.compile(r"^HTTP/[0-9.]+ (\d{3})")
+
+
+def split_http(text):
+    head, sep, body = text.replace("\r\n", "\n").partition("\n\n")
+    lines = head.split("\n")
+    m = STATUS_RE.match(lines[0] if lines else "")
+    if not m:
+        return None, {}, text
+    headers = {}
+    for line in lines[1:]:
+        k, _, v = line.partition(":")
+        headers[k.strip().lower()] = v.strip()
+    return int(m.group(1)), headers, body
+
+
+def gh_get(path):
+    """GET with If-None-Match; a 304 reuses the cached body for free."""
+    cache_file = os.path.join(etag_dir, hashlib.sha1(path.encode()).hexdigest() + ".json")
+    cached = {}
+    try:
+        with open(cache_file, encoding="utf-8") as fh:
+            cached = json.load(fh)
+    except Exception:
+        cached = {}
+    args = [gh_bin, "api", "-i"]
+    if cached.get("etag") and cached.get("body") is not None:
+        args += ["-H", "If-None-Match: " + cached["etag"]]
+    p = subprocess.run(args + [path], capture_output=True, text=True, timeout=30)
+    status, headers, body = split_http(p.stdout or "")
+    if status == 304 and cached.get("body") is not None:
+        return SimpleNamespace(returncode=0, stdout=cached["body"], stderr="")
+    if p.returncode != 0:
+        return p
+    if status is not None and status != 200:
+        return SimpleNamespace(returncode=1, stdout="", stderr=f"HTTP {status}")
+    if headers.get("etag"):
+        tmp = cache_file + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump({"etag": headers["etag"], "body": body}, fh)
+        os.replace(tmp, cache_file)
+    return SimpleNamespace(returncode=0, stdout=body, stderr="")
 
 expected_by_repo = {}
 with open(inv_path, "r", encoding="utf-8") as fh:
@@ -380,10 +447,7 @@ total_online = 0
 
 for repo in sorted(expected_by_repo):
     # 1. Repo-level runners
-    p = subprocess.run(
-        [gh_bin, "api", f"repos/{repo}/actions/runners?per_page=100"],
-        capture_output=True, text=True, timeout=30
-    )
+    p = gh_get(f"repos/{repo}/actions/runners?per_page=100")
     if p.returncode != 0:
         api_errors.append(f"{repo} runners API rc={p.returncode}: {(p.stderr or p.stdout).strip()[:200]}")
     else:
@@ -411,10 +475,7 @@ for repo in sorted(expected_by_repo):
                         offline_runners.append(f"{repo}: {rname} (extra) status={st}")
 
     # 2. Queued workflow runs
-    q = subprocess.run(
-        [gh_bin, "api", f"repos/{repo}/actions/runs?status=queued&per_page=30"],
-        capture_output=True, text=True, timeout=30
-    )
+    q = gh_get(f"repos/{repo}/actions/runs?status=queued&per_page=30")
     if q.returncode != 0:
         api_errors.append(f"{repo} queued runs API rc={q.returncode}: {(q.stderr or q.stdout).strip()[:200]}")
     else:

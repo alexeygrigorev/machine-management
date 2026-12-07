@@ -99,7 +99,8 @@ chmod +x "${STUB_BIN}/sudo"
 
 cat > "${STUB_BIN}/gh" <<'STUB'
 #!/usr/bin/env bash
-# $1=api $2=endpoint
+# $1=api ... last arg=endpoint (monitor passes -i / -H If-None-Match)
+set -- "$1" "${@: -1}"
 if [[ "${STUB_GH_FAIL:-0}" == "1" ]]; then
   echo "HTTP 401 Unauthorized" >&2
   exit 1
@@ -127,6 +128,7 @@ run_mon() {
   shift
   env \
     PATH="${STUB_BIN}:/usr/bin:/bin" \
+    GH_CHECK_INTERVAL_SEC="${GH_CHECK_INTERVAL_SEC:-0}" \
     DATAMAILER_BIN="${STUB_BIN}/relay" \
     RELAY_MONITOR_CONFIG="/dev/null" \
     RELAY_ALERT_LIB="${MON_DIR}/relay-alert-lib.sh" \
@@ -192,6 +194,42 @@ STUB_MAIL_LOG="$MAIL3" STUB_RECOVER_LOG="$REC3" STUB_DISK_PCT=86 run_mon "$S3" >
 assert_eq "disk 86% fails" "$rc" "1"
 assert_contains "disk 86% alerts" "$(cat "$MAIL3")" "FAIL (runner-disk-hetzner)"
 
+# ---- Test 3b: disk hysteresis (no RECOVERED until <= 80%) ----
+rc=0
+: > "$MAIL3"
+STUB_MAIL_LOG="$MAIL3" STUB_RECOVER_LOG="$REC3" STUB_DISK_PCT=83 run_mon "$S3" >/dev/null 2>&1 || rc=$?
+assert_eq "disk 83% after FAIL holds (exit 0)" "$rc" "0"
+assert_eq "disk 83% after FAIL sends nothing" "$(grep -c 'runner-disk-hetzner' "$MAIL3" || true)" "0"
+assert_contains "disk 83% keeps FAIL state" "$(cat "$S3/runner-disk-hetzner.state")" "STATUS=FAIL"
+STUB_MAIL_LOG="$MAIL3" STUB_RECOVER_LOG="$REC3" STUB_DISK_PCT=79 run_mon "$S3" >/dev/null 2>&1 || true
+assert_contains "disk 79% recovers" "$(cat "$MAIL3")" "RECOVERED (runner-disk-hetzner)"
+
+# ---- Test 3c: GitHub API cadence + ETag reuse ----
+S3C="${TMP}/s3c"; mkdir -p "$S3C"
+MAIL3C="${TMP}/mail3c.log"; : > "$MAIL3C"
+out="$(STUB_MAIL_LOG="$MAIL3C" STUB_RECOVER_LOG="$REC3" GH_CHECK_INTERVAL_SEC=600 run_mon "$S3C" 2>&1 || true)"
+assert_contains "first run checks GitHub" "$out" "OK check=runner-gh-api"
+out="$(STUB_MAIL_LOG="$MAIL3C" STUB_RECOVER_LOG="$REC3" GH_CHECK_INTERVAL_SEC=600 run_mon "$S3C" 2>&1 || true)"
+assert_contains "second run within interval skips GitHub" "$out" "SKIP check=runner-gh-api"
+cat > "${TMP}/gh-etag" <<'STUB'
+#!/usr/bin/env bash
+echo "$*" >> "${STUB_GH_ARGS_LOG}"
+if [[ "$*" == *"If-None-Match"* ]]; then
+  printf 'HTTP/2.0 304 Not Modified\nEtag: W/"x"\n\n'
+  exit 1
+fi
+case "${@: -1}" in
+  *"/actions/runners"*) printf 'HTTP/2.0 200 OK\nEtag: W/"x"\n\n{"runners":[{"name":"hetzner-r1","status":"online","busy":false}]}\n' ;;
+  *) printf 'HTTP/2.0 200 OK\nEtag: W/"x"\n\n{"workflow_runs":[]}\n' ;;
+esac
+STUB
+chmod +x "${TMP}/gh-etag"
+S3E="${TMP}/s3e"; mkdir -p "$S3E"; : > "${TMP}/gh-args.log"
+STUB_GH_ARGS_LOG="${TMP}/gh-args.log" STUB_MAIL_LOG="$MAIL3C" STUB_RECOVER_LOG="$REC3" run_mon "$S3E" GH_BIN="${TMP}/gh-etag" >/dev/null 2>&1 || true
+out="$(STUB_GH_ARGS_LOG="${TMP}/gh-args.log" STUB_MAIL_LOG="$MAIL3C" STUB_RECOVER_LOG="$REC3" run_mon "$S3E" GH_BIN="${TMP}/gh-etag" 2>&1 || true)"
+assert_contains "304 reuses cached runners body" "$out" "OK check=runner-github-status"
+assert_eq "second run sent conditional requests" "$(grep -c 'If-None-Match: W/"x"' "${TMP}/gh-args.log")" "2"
+
 # ---- Test 4: GitHub API offline runner + queue wait > 15 min ----
 # MONITOR_NOW=1795435200 -> 2026-11-23T12:00:00Z; 20 min earlier is 2026-11-23T11:40:00Z
 S4="${TMP}/s4"; mkdir -p "$S4"
@@ -233,6 +271,45 @@ RUNNER_BASE_DIR="$RBASE" SKIP_SYSTEMD_HARDEN=1 DISK_USED_PCT_OVERRIDE=50 BUSY_RU
 assert_eq "cleanup removes idle stale tmp" "$(test -f "${RBASE}/idle-1/_work/_temp/stale.tmp" && echo yes || echo no)" "no"
 assert_eq "cleanup removes old _diag log" "$(test -f "${RBASE}/idle-1/_diag/old.log" && echo yes || echo no)" "no"
 assert_eq "cleanup preserves busy runner _work/_temp" "$(test -f "${RBASE}/busy-1/_work/_temp/active.tmp" && echo yes || echo no)" "yes"
+
+# ---- rootless docker prune + prejob guard ----
+DSTUB="${TMP}/dbin"; mkdir -p "$DSTUB"
+cat > "${DSTUB}/docker" <<'STUB'
+#!/usr/bin/env bash
+echo "DOCKER_HOST=${DOCKER_HOST} $*" >> "${STUB_DOCKER_LOG}"
+if [[ "$1" == "images" ]]; then
+  echo "ghcr.io/datatalksclub/website:old|2020-01-01 10:00:00 +0000 UTC"
+  echo "ghcr.io/datatalksclub/website:new|$(date -u '+%Y-%m-%d %H:%M:%S') +0000 UTC"
+  echo "python:3.12|2020-01-01 10:00:00 +0000 UTC"
+fi
+exit 0
+STUB
+cat > "${DSTUB}/runuser" <<'STUB'
+#!/usr/bin/env bash
+# runuser -u USER -- cmd...
+shift 3
+exec "$@"
+STUB
+chmod +x "${DSTUB}/docker" "${DSTUB}/runuser"
+DLOG="${TMP}/docker.log"; : > "$DLOG"
+ME="$(id -un)"
+PATH="${DSTUB}:$PATH" STUB_DOCKER_LOG="$DLOG" RUNNER_BASE_DIR="$RBASE" SKIP_SYSTEMD_HARDEN=1 DISK_USED_PCT_OVERRIDE=50 \
+  ROOTLESS_DOCKER_USERS="$ME" ROOTLESS_SOCKET_OVERRIDE=1 RUNUSER_BIN="${DSTUB}/runuser" BUSY_RUNNERS_OVERRIDE="busy-1" \
+  bash "$CLEANUP_SCRIPT" >/dev/null 2>&1
+dl="$(cat "$DLOG")"
+assert_contains "cleanup prunes rootless builder cache with age floor" "$dl" "unix:///run/user/$(id -u)/docker.sock builder prune -af --filter until=2h"
+assert_contains "cleanup removes old own image tag" "$dl" "rmi ghcr.io/datatalksclub/website:old"
+assert_eq "cleanup keeps fresh own image tag" "$(grep -c 'rmi ghcr.io/datatalksclub/website:new' "$DLOG" || true)" "0"
+assert_eq "cleanup keeps third-party image below prune pct" "$(grep -c 'rmi python' "$DLOG" || true)" "0"
+: > "$DLOG"
+PATH="${DSTUB}:$PATH" STUB_DOCKER_LOG="$DLOG" DISK_AVAIL_KB_OVERRIDE=$((40 * 1048576)) ROOTLESS_SOCKET_OVERRIDE=1 \
+  PREJOB_LOCK="${TMP}/pj.lock" bash "$CLEANUP_SCRIPT" --prejob >/dev/null 2>&1; rc=$?
+assert_eq "prejob guard exits 0 with room" "$rc" "0"
+assert_eq "prejob guard does nothing with room" "$(wc -l < "$DLOG" | tr -d ' ')" "0"
+PATH="${DSTUB}:$PATH" STUB_DOCKER_LOG="$DLOG" DISK_AVAIL_KB_OVERRIDE=$((5 * 1048576)) DISK_USED_PCT_OVERRIDE=93 ROOTLESS_SOCKET_OVERRIDE=1 \
+  PREJOB_LOCK="${TMP}/pj.lock" bash "$CLEANUP_SCRIPT" --prejob >/dev/null 2>&1; rc=$?
+assert_eq "prejob guard exits 0 when low" "$rc" "0"
+assert_contains "prejob guard prunes when low" "$(cat "$DLOG")" "builder prune -af --filter until=2h"
 
 echo "SUMMARY: PASS=${PASS} FAIL=${FAIL}"
 [[ "$FAIL" -eq 0 ]]

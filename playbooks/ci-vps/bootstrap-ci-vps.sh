@@ -372,6 +372,7 @@ fi
 printf '%s' "\$CLEANUP_SCRIPT_B64" | base64 -d > /usr/local/sbin/gha-runner-cleanup.sh
 chmod 0755 /usr/local/sbin/gha-runner-cleanup.sh
 bash -n /usr/local/sbin/gha-runner-cleanup.sh
+ln -sfn /usr/local/sbin/gha-runner-cleanup.sh /usr/local/sbin/gha-runner-prejob-guard.sh
 
 printf '%s' "\$CLEANUP_SERVICE_B64" | base64 -d > /etc/systemd/system/gha-runner-cleanup.service
 printf '%s' "\$CLEANUP_TIMER_B64" | base64 -d > /etc/systemd/system/gha-runner-cleanup.timer

@@ -685,6 +685,62 @@ class RollingTests(unittest.TestCase):
         self.assertEqual(env['IMAGE_DIGEST'], digest_good)
         self.assertEqual(env['ROLLING_ORIGINAL_COMMAND'], '["web-migrate"]')
 
+    def test_github_green_source_state_uses_etag_and_run_cache(self):
+        import subprocess
+        import tempfile
+        sha = 'd' * 40
+        digest = 'sha256:' + '3' * 64
+        ver = f'20261207-210000-{sha[:7]}'
+        runs = json.dumps({'workflow_runs': [
+            {'id': 3002, 'head_sha': 'e' * 40, 'conclusion': 'failure'},
+            {'id': 3001, 'head_sha': sha, 'conclusion': 'failure'},
+        ]})
+        calls = []
+        state = {'changed': False}
+
+        def fake_gh(args):
+            calls.append(args)
+            if args[:2] == ['api', '-i']:
+                if '-H' in args:
+                    if state['changed']:
+                        return 'HTTP/2.0 200 OK\nEtag: W/"two"\n\n' + runs
+                    raise subprocess.CalledProcessError(1, 'gh', output='HTTP/2.0 304 Not Modified\nEtag: W/"one"\n\n')
+                return 'HTTP/2.0 200 OK\r\nEtag: W/"one"\r\n\r\n' + runs
+            path = args[1]
+            if path.endswith('/runs/3002/jobs?per_page=100'):
+                return json.dumps({'jobs': [
+                    {'id': 1, 'name': rolling.REQUIRED_CORE_GATE_JOB_NAMES[0], 'conclusion': 'failure'}]})
+            if path.endswith('/runs/3001/jobs?per_page=100'):
+                return json.dumps({'jobs': [
+                    {'id': 5, 'name': 'deploy', 'conclusion': 'failure'},
+                    *[{'id': 20 + i, 'name': n, 'conclusion': 'success'}
+                      for i, n in enumerate(rolling.REQUIRED_CORE_GATE_JOB_NAMES)]]})
+            if path.endswith('/jobs/5/logs'):
+                return f'IMAGE_TAG: {ver}\nIMAGE_DIGEST: {digest}\n'
+            raise AssertionError(f'Unexpected gh args: {args}')
+
+        cfg = {'source_kind': 'github-green-main', 'github_repository': 'DataTalksClub/website',
+               'image': 'ghcr.io/datatalksclub/website', 'environment': {'X': '1'}}
+        with tempfile.TemporaryDirectory() as tmp:
+            cache = Path(tmp) / 'cache.json'
+            first = rolling.github_green_source_state(cfg, gh_runner=fake_gh, cache_path=cache)
+            self.assertEqual(first[0], f'ghcr.io/datatalksclub/website:{ver}')
+            self.assertEqual(len(calls), 4)
+            # Unchanged list: one conditional request, nothing else.
+            calls.clear()
+            second = rolling.github_green_source_state(cfg, gh_runner=fake_gh, cache_path=cache)
+            self.assertEqual(second, first)
+            self.assertEqual(len(calls), 1)
+            self.assertIn('If-None-Match: W/"one"', calls[0])
+            # Changed list with the same runs: resolutions come from the cache.
+            calls.clear()
+            state['changed'] = True
+            third = rolling.github_green_source_state(cfg, gh_runner=fake_gh, cache_path=cache)
+            self.assertEqual(third, first)
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(third[1]['X'], '1')
+            self.assertNotIn('ghp_', cache.read_text())
+
 
 if __name__ == '__main__':
     unittest.main()

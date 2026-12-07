@@ -24,11 +24,11 @@ IOSchedulingClass=idle
 '
 
 TIMER_UNIT='[Unit]
-Description=Run GitHub Actions runner workdir cleanup every 6 hours
+Description=Run GitHub Actions runner cleanup and rootless docker prune hourly
 
 [Timer]
 OnBootSec=10min
-OnUnitActiveSec=6h
+OnUnitActiveSec=1h
 Persistent=true
 
 [Install]
@@ -39,6 +39,7 @@ install_local() {
   echo "== installing gha-runner-cleanup.sh locally =="
   sudo install -m 0755 "$CLEANUP_SRC" /usr/local/sbin/gha-runner-cleanup.sh
   bash -n /usr/local/sbin/gha-runner-cleanup.sh && echo "SYNTAX_OK"
+  sudo ln -sfn /usr/local/sbin/gha-runner-cleanup.sh /usr/local/sbin/gha-runner-prejob-guard.sh
 
   printf '%s' "$SERVICE_UNIT" | sudo tee /etc/systemd/system/gha-runner-cleanup.service >/dev/null
   printf '%s' "$TIMER_UNIT" | sudo tee /etc/systemd/system/gha-runner-cleanup.timer >/dev/null
@@ -67,6 +68,7 @@ set -euo pipefail
 sudo install -m 0755 /tmp/gha-runner-cleanup.sh /usr/local/sbin/gha-runner-cleanup.sh
 rm -f /tmp/gha-runner-cleanup.sh
 bash -n /usr/local/sbin/gha-runner-cleanup.sh && echo "SYNTAX_OK"
+sudo ln -sfn /usr/local/sbin/gha-runner-cleanup.sh /usr/local/sbin/gha-runner-prejob-guard.sh
 
 cat <<'UNIT' | sudo tee /etc/systemd/system/gha-runner-cleanup.service >/dev/null
 ${SERVICE_UNIT}UNIT

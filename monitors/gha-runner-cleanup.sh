@@ -12,15 +12,33 @@
 #      rotates old _diag/*.log files.
 #   3. When Docker is present and root disk usage exceeds DOCKER_PRUNE_PCT
 #      (default 70%), prunes unused Docker objects older than 24h.
+#   4. Every run (hourly timer) prunes the ROOTLESS Docker store of each user
+#      in ROOTLESS_DOCKER_USERS (default gha-runner): BuildKit cache, stopped
+#      containers and our own pushed image tags (OWN_IMAGE_PREFIXES) older
+#      than DOCKER_PRUNE_UNTIL (default 2h), plus all unused images older than
+#      24h when disk >= DOCKER_PRUNE_PCT. The root `docker` CLI talks to
+#      /var/run/docker.sock and never sees ~gha-runner/.local/share/docker,
+#      which is why contabo-ci filled up on 2026-12-07 (b5b1d794, t4319u).
+#
+# Pre-job guard: invoked as gha-runner-prejob-guard.sh (symlink) or with
+# --prejob from the runner job-started hook (ci-slot-acquire.sh). It only
+# reads df; when free space on / is below PREJOB_MIN_FREE_GB (default 15) it
+# prunes the caller's rootless Docker store (same 2h age floor) under a lock.
+# It never fails the job.
 #
 # Usage:
-#   gha-runner-cleanup.sh [--dry-run]
+#   gha-runner-cleanup.sh [--dry-run] [--prejob]
 set -euo pipefail
 
 DRY_RUN=0
+PREJOB=0
+case "$(basename "$0")" in
+  gha-runner-prejob-guard*) PREJOB=1 ;;
+esac
 for arg in "$@"; do
   case "$arg" in
     --dry-run) DRY_RUN=1 ;;
+    --prejob) PREJOB=1 ;;
     *) echo "Unknown argument: $arg" >&2; exit 2 ;;
   esac
 done
@@ -33,6 +51,14 @@ AGGRESSIVE_DISK_PCT="${AGGRESSIVE_DISK_PCT:-75}"
 DOCKER_PRUNE_PCT="${DOCKER_PRUNE_PCT:-70}"
 SKIP_SYSTEMD_HARDEN="${SKIP_SYSTEMD_HARDEN:-0}"
 SYSTEMD_DIR="${SYSTEMD_DIR:-/etc/systemd/system}"
+ROOTLESS_DOCKER_USERS="${ROOTLESS_DOCKER_USERS:-gha-runner}"
+DOCKER_PRUNE_UNTIL="${DOCKER_PRUNE_UNTIL:-2h}"
+OWN_IMAGE_PREFIXES="${OWN_IMAGE_PREFIXES:-ghcr.io/datatalksclub/ ghcr.io/alexeygrigorev/ ghcr.io/ai-shipping-labs/}"
+PREJOB_MIN_FREE_GB="${PREJOB_MIN_FREE_GB:-15}"
+PREJOB_LOCK="${PREJOB_LOCK:-/tmp/gha-runner-prejob-guard.lock}"
+DOCKER_BIN="${DOCKER_BIN:-docker}"
+RUNUSER_BIN="${RUNUSER_BIN:-runuser}"
+PRUNE_TIMEOUT_SEC="${PRUNE_TIMEOUT_SEC:-600}"
 
 log() { printf '%s [gha-runner-cleanup] %s\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "$*"; }
 
@@ -42,6 +68,114 @@ root_disk_used_pct() {
     return
   fi
   df -P / | awk 'NR==2 {gsub(/%/, "", $5); print $5}'
+}
+
+root_disk_avail_kb() {
+  if [[ -n "${DISK_AVAIL_KB_OVERRIDE:-}" ]]; then
+    echo "$DISK_AVAIL_KB_OVERRIDE"
+    return
+  fi
+  df -Pk / | awk 'NR==2 {print $4}'
+}
+
+# Run a docker command against <user>'s rootless daemon.
+# $1=user $2=uid, rest = docker args.
+rootless_docker() {
+  local user="$1" uid="$2"
+  shift 2
+  local sock="unix:///run/user/${uid}/docker.sock"
+  if [[ "$(id -u)" == "$uid" ]]; then
+    env XDG_RUNTIME_DIR="/run/user/${uid}" DOCKER_HOST="$sock" \
+      timeout "$PRUNE_TIMEOUT_SEC" "$DOCKER_BIN" "$@"
+  else
+    "$RUNUSER_BIN" -u "$user" -- env XDG_RUNTIME_DIR="/run/user/${uid}" DOCKER_HOST="$sock" \
+      timeout "$PRUNE_TIMEOUT_SEC" "$DOCKER_BIN" "$@"
+  fi
+}
+
+until_to_seconds() {
+  local v="$1"
+  case "$v" in
+    *h) echo $(( ${v%h} * 3600 )) ;;
+    *m) echo $(( ${v%m} * 60 )) ;;
+    *s) echo "${v%s}" ;;
+    *) echo "$v" ;;
+  esac
+}
+
+# Prune one user's rootless docker store. Never touches anything newer than
+# DOCKER_PRUNE_UNTIL, so a running job's fresh layers/images stay intact.
+# $1=user $2=disk_used_pct
+prune_rootless_docker_for() {
+  local user="$1" used_pct="$2" uid
+  uid="$(id -u "$user" 2>/dev/null)" || { log "SKIP rootless docker prune: no user ${user}"; return 0; }
+  if [[ -z "${ROOTLESS_SOCKET_OVERRIDE:-}" && ! -S "/run/user/${uid}/docker.sock" ]]; then
+    log "SKIP rootless docker prune for ${user}: no daemon socket /run/user/${uid}/docker.sock"
+    return 0
+  fi
+  if [[ "$DRY_RUN" == "1" ]]; then
+    log "DRY-RUN: would prune rootless docker for ${user} (builder/containers/own image tags older than ${DOCKER_PRUNE_UNTIL})"
+    return 0
+  fi
+  local before after cutoff now
+  before="$(root_disk_avail_kb)"
+  rootless_docker "$user" "$uid" builder prune -af --filter "until=${DOCKER_PRUNE_UNTIL}" >/dev/null 2>&1 \
+    || log "WARN: rootless builder prune failed for ${user}"
+  rootless_docker "$user" "$uid" container prune -f --filter "until=${DOCKER_PRUNE_UNTIL}" >/dev/null 2>&1 \
+    || log "WARN: rootless container prune failed for ${user}"
+  # Our own release tags are already pushed to the registry; drop local copies
+  # older than the age floor. Images in use by a container are refused by rmi.
+  now="$(date +%s)"
+  cutoff=$(( now - $(until_to_seconds "$DOCKER_PRUNE_UNTIL") ))
+  local ref created created_s prefix own removed=0
+  while IFS='|' read -r ref created; do
+    [[ -n "$ref" && "$ref" != *"<none>"* ]] || continue
+    own=0
+    for prefix in $OWN_IMAGE_PREFIXES; do
+      [[ "${ref,,}" == "${prefix,,}"* ]] && own=1
+    done
+    [[ "$own" == 1 ]] || continue
+    created_s="$(date -d "${created% [A-Z]*}" +%s 2>/dev/null || echo "$now")"
+    if [[ "$created_s" -lt "$cutoff" ]]; then
+      rootless_docker "$user" "$uid" rmi "$ref" >/dev/null 2>&1 && removed=$((removed + 1)) || true
+    fi
+  done < <(rootless_docker "$user" "$uid" images --format '{{.Repository}}:{{.Tag}}|{{.CreatedAt}}' 2>/dev/null || true)
+  rootless_docker "$user" "$uid" image prune -f --filter "until=${DOCKER_PRUNE_UNTIL}" >/dev/null 2>&1 || true
+  if [[ "$used_pct" =~ ^[0-9]+$ && "$used_pct" -ge "$DOCKER_PRUNE_PCT" ]]; then
+    rootless_docker "$user" "$uid" image prune -af --filter "until=24h" >/dev/null 2>&1 || true
+  fi
+  after="$(root_disk_avail_kb)"
+  log "PRUNED rootless docker for ${user}: removed ${removed} own image tags, freed $(( (after - before) / 1024 )) MiB (avail $(( after / 1048576 )) GiB)"
+}
+
+prune_rootless_docker() {
+  command -v "$DOCKER_BIN" >/dev/null 2>&1 || return 0
+  local used_pct user
+  used_pct="$(root_disk_used_pct)"
+  for user in $ROOTLESS_DOCKER_USERS; do
+    prune_rootless_docker_for "$user" "$used_pct"
+  done
+}
+
+# Job-started hook: cheap when there is room, prunes only when / is low.
+prejob_guard() {
+  local avail_kb min_kb me
+  avail_kb="$(root_disk_avail_kb)"
+  min_kb=$(( PREJOB_MIN_FREE_GB * 1048576 ))
+  if [[ "$avail_kb" -ge "$min_kb" ]]; then
+    return 0
+  fi
+  me="$(id -un)"
+  log "prejob guard: only $(( avail_kb / 1048576 )) GiB free on / (< ${PREJOB_MIN_FREE_GB} GiB); pruning rootless docker for ${me}"
+  (
+    flock -n 9 || { log "prejob guard: another prune is running; continuing"; exit 0; }
+    ROOTLESS_DOCKER_USERS="$me" prune_rootless_docker
+  ) 9>"$PREJOB_LOCK" || true
+  avail_kb="$(root_disk_avail_kb)"
+  if [[ "$avail_kb" -lt $(( 3 * 1048576 )) ]]; then
+    echo "::warning::runner host has only $(( avail_kb / 1048576 )) GiB free on / after prune"
+  fi
+  return 0
 }
 
 detect_memory_limits() {
@@ -243,5 +377,11 @@ cleanup_runners() {
   log "Finished runner cleanup (root disk used=${after_pct}%)"
 }
 
+if [[ "$PREJOB" == "1" ]]; then
+  prejob_guard || true
+  exit 0
+fi
+
 ensure_systemd_resilience
 cleanup_runners
+prune_rootless_docker

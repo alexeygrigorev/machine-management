@@ -12,7 +12,7 @@ and `contabo-ci-2`).
 | [`register-runners.sh`](register-runners.sh) | Idempotent helper to register 1..N GitHub Actions runners for a repo, install `actions.runner.*` systemd services with `20-resilience.conf`, and verify online status |
 | [`templates/20-resilience.conf`](templates/20-resilience.conf) | Reference systemd drop-in (`Restart=always`, `RestartSec=10`, `StartLimitIntervalSec=0`, `MemoryHigh`/`MemoryMax`, `OOMScoreAdjust=200`) |
 | [`templates/gha-runner-cleanup.service`](templates/gha-runner-cleanup.service) | Reference oneshot unit for `/usr/local/sbin/gha-runner-cleanup.sh` |
-| [`templates/gha-runner-cleanup.timer`](templates/gha-runner-cleanup.timer) | Reference 6-hour timer for `gha-runner-cleanup.service` |
+| [`templates/gha-runner-cleanup.timer`](templates/gha-runner-cleanup.timer) | Reference hourly timer for `gha-runner-cleanup.service` |
 
 ## Prerequisites
 
