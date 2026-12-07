@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+# Drill-only msmtp wrapper: stamps a recorded Message-ID header, then hands the
+# message to the real msmtp/SES path unchanged. Refuses any recipient but dev@.
+for a in "$@"; do case "$a" in *@*) [[ "$a" == dev@dtcdev.click || "$a" == alerts@dtcdev.click ]] || { echo "drill: refusing recipient $a" >&2; exit 64; };; esac; done
+mid="<dd66c01a-drill-$(date -u +%Y%m%dT%H%M%SZ)-$RANDOM$RANDOM@dtcdev.click>"
+msg="$(cat)"
+subj="$(printf '%s\n' "$msg" | sed -n 's/^Subject: //p' | head -1)"
+if printf 'Message-ID: %s\n%s\n' "$mid" "$msg" | /usr/bin/msmtp --logfile="$DRILL_DIR/msmtp-ses.log" "$@"; then
+  printf '%s\t%s\t%s\tsent\n' "$(date -u +%FT%TZ)" "$mid" "$subj" >> "$DRILL_DIR/message-ids.tsv"
+else
+  rc=$?; printf '%s\t%s\t%s\tFAILED rc=%s\n' "$(date -u +%FT%TZ)" "$mid" "$subj" "$rc" >> "$DRILL_DIR/message-ids.tsv"; exit $rc
+fi
