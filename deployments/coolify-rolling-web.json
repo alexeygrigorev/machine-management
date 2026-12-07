@@ -79,12 +79,12 @@
     },
     {
       "name": "website",
-      "source_uuid": "wodajblzizrjunwme3ossav3",
-      "source_kind": "application",
-      "source_container_prefix": "web-wodajblzizrjunwme3ossav3-",
+      "source_kind": "github-green-main",
+      "github_repository": "DataTalksClub/website",
+      "github_workflow": "deploy-coolify.yml",
       "ssh_host": "contabo-a",
-      "image": "dtc-website",
-      "rollout_mode": "git-commit",
+      "image": "ghcr.io/datatalksclub/website",
+      "source_tag_format": "dated",
       "destination_environment": [
         "DATABASE_URL",
         "DEPLOY_EXPECTED_DATABASE",
@@ -108,7 +108,10 @@
       ],
       "environment": {
         "GUNICORN_CMD_ARGS": "--threads 4",
-        "ROLLING_APP_URL": "http://127.0.0.1:8000/health/ready"
+        "WEB_CONCURRENCY": "2",
+        "WEB_THREADS": "4",
+        "ROLLING_ORIGINAL_COMMAND": "[\"web-migrate\"]",
+        "ROLLING_APP_URL": "http://127.0.0.1:8001/health/ready"
       },
       "path": "/health/ready",
       "port": "8000",
@@ -119,7 +122,57 @@
       "manage_labels": true,
       "resource_limits": {
         "limits_cpus": "4",
-        "limits_memory": "1g",
+        "limits_memory": "8g",
+        "limits_cpu_shares": 4096
+      },
+      "guard_routing_overlap": true
+    },
+    {
+      "name": "website-b",
+      "source_kind": "github-green-main",
+      "github_repository": "DataTalksClub/website",
+      "github_workflow": "deploy-coolify.yml",
+      "ssh_host": "contabo-a",
+      "image": "ghcr.io/datatalksclub/website",
+      "source_tag_format": "dated",
+      "destination_environment": [
+        "DATABASE_URL",
+        "DEPLOY_EXPECTED_DATABASE",
+        "DEPLOY_EXPECTED_ROLE",
+        "RELAY_TRANSACTIONAL_DRY_RUN",
+        "AWS_ACCESS_KEY_ID",
+        "AWS_SECRET_ACCESS_KEY",
+        "RELAY_API_KEY",
+        "RELAY_BASE_URL",
+        "DJANGO_SETTINGS_MODULE"
+      ],
+      "destination_environment_optional": [
+        "AWS_SESSION_TOKEN",
+        "AWS_SECURITY_TOKEN",
+        "RELAY_WEBHOOK_SECRET",
+        "DTC_ENVIRONMENT",
+        "CANONICAL_ORIGIN",
+        "DJANGO_ALLOWED_HOSTS",
+        "DJANGO_CSRF_TRUSTED_ORIGINS",
+        "RELAY_NEWSLETTER_API_KEY"
+      ],
+      "environment": {
+        "GUNICORN_CMD_ARGS": "--threads 4",
+        "WEB_CONCURRENCY": "2",
+        "WEB_THREADS": "4",
+        "ROLLING_ORIGINAL_COMMAND": "[\"web\"]",
+        "ROLLING_APP_URL": "http://127.0.0.1:8001/health/ready"
+      },
+      "path": "/health/ready",
+      "port": "8000",
+      "app_uuid": "d18vjytnnuq6xyzi71ulnnhk",
+      "label_namespace": "nax9srpks6z7w1jgpebiuwuov3",
+      "domains": "http://origin.website.datatalks.club,http://prod.datatalks.club,http://wodajblzizrjunwme3ossav3.169.58.119.163.sslip.io",
+      "health_check_command": "python /opt/coolify-healthcheck.py",
+      "manage_labels": true,
+      "resource_limits": {
+        "limits_cpus": "4",
+        "limits_memory": "8g",
         "limits_cpu_shares": 4096
       },
       "guard_routing_overlap": true

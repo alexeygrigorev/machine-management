@@ -639,6 +639,52 @@ class RollingTests(unittest.TestCase):
         self.assertIn('web-nativev3.priority=110', labels)
         self.assertIn('dtc.rolling-web.application=native', labels)
 
+    def test_github_green_source_state_skips_failed_gates_and_picks_newest_green(self):
+        sha_bad = 'c' * 40
+        sha_good = 'b' * 40
+        digest_good = 'sha256:' + '2' * 64
+        ver_good = f'20261207-160000-{sha_good[:7]}'
+        runs = {
+            'workflow_runs': [
+                {'id': 2002, 'head_sha': sha_bad, 'conclusion': 'failure'},
+                {'id': 2001, 'head_sha': sha_good, 'conclusion': 'failure'},
+            ]
+        }
+
+        def fake_gh(args):
+            path = args[1]
+            if '/actions/workflows/' in path:
+                return json.dumps(runs)
+            if path.endswith('/runs/2002/jobs?per_page=100'):
+                return json.dumps({'jobs': [
+                    {'id': 1, 'name': 'Build & Deploy Dev (<=1m)', 'conclusion': 'success'},
+                    {'id': 2, 'name': rolling.REQUIRED_CORE_GATE_JOB_NAMES[0], 'conclusion': 'failure'},
+                ]})
+            if path.endswith('/runs/2001/jobs?per_page=100'):
+                return json.dumps({'jobs': [
+                    {'id': 3, 'name': 'Build & Deploy Dev (<=1m)', 'conclusion': 'failure'},
+                    *[
+                        {'id': 10 + i, 'name': name, 'conclusion': 'success'}
+                        for i, name in enumerate(rolling.REQUIRED_CORE_GATE_JOB_NAMES)
+                    ],
+                ]})
+            if path.endswith('/jobs/3/logs'):
+                return f'Built & pushed ghcr.io/datatalksclub/website:{ver_good} ({digest_good})'
+            raise AssertionError(f'Unexpected gh args: {args}')
+
+        cfg = {
+            'source_kind': 'github-green-main',
+            'github_repository': 'DataTalksClub/website',
+            'image': 'ghcr.io/datatalksclub/website',
+            'environment': {'ROLLING_ORIGINAL_COMMAND': '["web-migrate"]'},
+        }
+        image, env = rolling.github_green_source_state(cfg, gh_runner=fake_gh)
+        self.assertEqual(image, f'ghcr.io/datatalksclub/website:{ver_good}')
+        self.assertEqual(env['VERSION'], ver_good)
+        self.assertEqual(env['SOURCE_SHA'], sha_good)
+        self.assertEqual(env['IMAGE_DIGEST'], digest_good)
+        self.assertEqual(env['ROLLING_ORIGINAL_COMMAND'], '["web-migrate"]')
+
 
 if __name__ == '__main__':
     unittest.main()

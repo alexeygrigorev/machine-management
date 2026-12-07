@@ -177,7 +177,97 @@ def rolling_guard(app, allowed_build_packs=('dockerimage',)):
         raise ValueError('Native application is not eligible for health-gated rolling updates')
 
 
+REQUIRED_CORE_GATE_JOB_NAMES = (
+    'Core Static & Contract Checks',
+    'Core Backend & Integration (shard 1/2)',
+    'Core Backend & Integration (shard 2/2)',
+    'Core PostgreSQL 16 Gate',
+    'Core Playwright User Journeys',
+)
+_BUILT_PUSHED_RE = re.compile(
+    r'Built & pushed [^\s:]+:(\d{8}-\d{6}-[a-f0-9]{7}) \((sha256:[a-f0-9]{64})\)'
+)
+_IMAGE_TAG_LINE_RE = re.compile(r'\bIMAGE_TAG:\s*(\d{8}-\d{6}-[a-f0-9]{7})\b')
+_IMAGE_DIGEST_LINE_RE = re.compile(r'\bIMAGE_DIGEST:\s*(sha256:[a-f0-9]{64})\b')
+
+
+def _gh_cli(args):
+    return subprocess.check_output(['gh', *args], text=True, stderr=subprocess.DEVNULL, timeout=30)
+
+
+def github_green_source_state(config, gh_runner=_gh_cli):
+    """Return the newest green main image & env without following unverified staging."""
+    repo = config['github_repository']
+    workflow = config.get('github_workflow', 'deploy-coolify.yml')
+    if not re.fullmatch(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+', repo) or not re.fullmatch(r'[A-Za-z0-9_.-]+', workflow):
+        raise ValueError('Invalid GitHub repository or workflow identifier')
+    raw = gh_runner(['api', f'repos/{repo}/actions/workflows/{workflow}/runs?branch=main&status=completed&per_page=10'])
+    runs = json.loads(raw or '{}').get('workflow_runs') or []
+    for run in runs:
+        conclusion = str(run.get('conclusion') or '')
+        if conclusion not in ('success', 'failure'):
+            continue
+        run_id = str(run.get('id') or '')
+        head_sha = str(run.get('head_sha') or '')
+        if not run_id or not re.fullmatch(r'[a-f0-9]{40}', head_sha):
+            continue
+        version = ''
+        digest = ''
+        if conclusion == 'success':
+            with tempfile.TemporaryDirectory() as tmp:
+                try:
+                    gh_runner(['run', 'download', run_id, '--repo', repo, '-n', 'certified-release', '-D', tmp])
+                    record = json.loads((Path(tmp) / 'certified-release.json').read_text())
+                    if record.get('source_sha') == head_sha and str(record.get('dev_run_id')) == run_id:
+                        version = str(record.get('version') or '')
+                        digest = str(record.get('image_digest') or '')
+                except (subprocess.CalledProcessError, OSError, ValueError):
+                    pass
+        if not version or not digest:
+            try:
+                jobs_raw = gh_runner(['api', f'repos/{repo}/actions/runs/{run_id}/jobs?per_page=100'])
+            except subprocess.CalledProcessError:
+                continue
+            jobs = json.loads(jobs_raw or '{}').get('jobs') or []
+            by_name = {str(j.get('name') or ''): j for j in jobs}
+            if conclusion == 'failure' and not all(
+                (j := by_name.get(name)) is not None and j.get('conclusion') == 'success'
+                for name in REQUIRED_CORE_GATE_JOB_NAMES
+            ):
+                continue
+            for job_name in ('Build & Deploy Dev (<=1m)', 'deploy', 'build-and-push'):
+                job = by_name.get(job_name)
+                if not job or not job.get('id'):
+                    continue
+                try:
+                    log_text = gh_runner(['api', f"repos/{repo}/actions/jobs/{job['id']}/logs"])
+                except subprocess.CalledProcessError:
+                    continue
+                m = _BUILT_PUSHED_RE.search(log_text)
+                if m:
+                    version, digest = m.group(1), m.group(2)
+                else:
+                    tm = _IMAGE_TAG_LINE_RE.search(log_text)
+                    dm = _IMAGE_DIGEST_LINE_RE.search(log_text)
+                    if tm and dm:
+                        version, digest = tm.group(1), dm.group(1)
+                if version and digest:
+                    break
+        if (
+            version
+            and digest
+            and version.endswith('-' + head_sha[:7])
+            and re.fullmatch(r'sha256:[a-f0-9]{64}', digest)
+        ):
+            env = {'VERSION': version, 'SOURCE_SHA': head_sha, 'IMAGE_DIGEST': digest}
+            env.update(config.get('environment', {}))
+            return f"{config['image']}:{version}", env
+    raise SourceUnavailable('No green main release available', reason='no-healthy-container')
+
+
 def source_state(config):
+    if config.get('source_kind') == 'github-green-main':
+        return github_green_source_state(config)
     uuid = config['source_uuid']
     if not re.fullmatch('[a-z0-9]+', uuid):
         raise ValueError('Invalid source identifier')
