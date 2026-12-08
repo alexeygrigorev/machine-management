@@ -1,0 +1,33 @@
+# Docker 29 uses the containerd image store; cAdvisor >=0.55 understands it.
+# Keep this separate from the legacy lgtm exporters and upgrade one host at a time.
+#
+# --docker_only=true and --disable_metrics=... are required on Contabo hosts:
+# without them, cAdvisor's fsHandler walks overlayfs trees across 60+ containers,
+# saturating the 0.5 CPU cgroup v2 CFS quota and inflating host /proc/pressure/cpu
+# (OBS F4_cpu_pressure_high) even when host CPUs are mostly idle.
+# See docs/contabo-b-cpu-psi-f4-2026-12-08.md.
+name: obs-cadvisor
+services:
+  cadvisor:
+    image: ghcr.io/google/cadvisor:0.55.1
+    container_name: obs-cadvisor
+    command:
+      - "--store_container_labels=false"
+      - "--housekeeping_interval=30s"
+      - "--docker_only=true"
+      - "--disable_metrics=disk,diskIO,advtcp,cpuset,hugetlb,memory_numa,process,referenced_memory,resctrl,sched,tcp,udp,percpu"
+    restart: unless-stopped
+    privileged: true
+    devices:
+      - /dev/kmsg:/dev/kmsg
+    ports:
+      - "127.0.0.1:9101:8080"
+      - "${CADVISOR_WG_IP:?Set the host WireGuard IP}:9101:8080"
+    volumes:
+      - /:/rootfs:ro
+      - /var/run:/var/run:ro
+      - /sys:/sys:ro
+      - /var/lib/docker:/var/lib/docker:ro
+      - /dev/disk:/dev/disk:ro
+    mem_limit: 2g
+    cpus: "0.5"
