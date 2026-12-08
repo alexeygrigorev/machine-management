@@ -26,6 +26,7 @@ echo "== copy sync scripts to /usr/local/sbin =="
 install -m 0755 "$REPO/backups/storagebox-sync.sh" /usr/local/sbin/storagebox-backup-sync.sh
 install -m 0755 "$REPO/backups/prune-storagebox.sh" /usr/local/sbin/prune-storagebox.sh
 install -m 0755 "$REPO/edge/acme-backup.sh" /usr/local/sbin/acme-backup.sh
+install -m 0644 "$REPO/monitors/relay-alert-lib.sh" /usr/local/sbin/relay-alert-lib.sh
 
 echo "== cron entry (04:30 Europe/Berlin daily) =="
 install -m 0644 "$REPO/backups/storagebox-sync.cron" /etc/cron.d/storagebox-backup-sync
