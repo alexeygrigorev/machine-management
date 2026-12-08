@@ -46,15 +46,69 @@ CP_B_HOST="${CP_B_HOST:-contabo-b}"
 CP_A_HOST_ID="${CP_A_HOST_ID:-contabo-a-163}"
 CP_B_HOST_ID="${CP_B_HOST_ID:-contabo-b-141}"
 OUTBOX_KEEP_DAYS="${OUTBOX_KEEP_DAYS:-3}"
+ALERT_TO="${ALERT_TO:-dev@dtcdev.click}"
+DRY_RUN="${DRY_RUN:-0}"
+ACME_BACKUP_BIN="${ACME_BACKUP_BIN:-/usr/local/sbin/acme-backup.sh}"
+PRUNE_STORAGEBOX_BIN="${PRUNE_STORAGEBOX_BIN:-/usr/local/sbin/prune-storagebox.sh}"
+
+_SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+_RELAY_LIB="${RELAY_ALERT_LIB:-}"
+if [[ -z "$_RELAY_LIB" ]]; then
+  if [[ -r "${_SCRIPT_DIR}/relay-alert-lib.sh" ]]; then
+    _RELAY_LIB="${_SCRIPT_DIR}/relay-alert-lib.sh"
+  elif [[ -r "${_SCRIPT_DIR}/../monitors/relay-alert-lib.sh" ]]; then
+    _RELAY_LIB="${_SCRIPT_DIR}/../monitors/relay-alert-lib.sh"
+  fi
+fi
+if [[ -n "$_RELAY_LIB" && -r "$_RELAY_LIB" ]]; then
+  # shellcheck disable=SC1090
+  source "$_RELAY_LIB"
+fi
+
+ERRORS=()
+FAILED=0
 
 log() { printf '%s %s\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "$*"; }
-fail() { log "ERROR: $*"; exit 1; }
+err() { log "ERROR: $*"; ERRORS+=("$*"); FAILED=1; }
+
+send_failure_alert() {
+  local summary="$1"
+  local subject="[storagebox-sync] FAIL ${summary}"
+  local details="" e
+  for e in "${ERRORS[@]}"; do
+    details="${details}- ${e}"$'\n'
+  done
+  local body
+  body="Storagebox mirror failed on $(hostname) at $(date -u '+%Y-%m-%dT%H:%M:%SZ').
+Summary: ${summary}
+Log: ~/.local/state/storagebox-sync/storagebox-backup-sync.log
+${details:+Errors:
+${details}}"
+  if [[ "$DRY_RUN" == "1" ]]; then
+    log "DRY_RUN would-alert subject='${subject}' to=${ALERT_TO}"
+    return 0
+  fi
+  if declare -F relay_send_alert >/dev/null 2>&1; then
+    if relay_send_alert "$ALERT_TO" "$subject" "$body"; then
+      log "ALERT subject='${subject}' via=relay to=${ALERT_TO}"
+    else
+      log "WARN: Relay delivery failed"
+    fi
+  else
+    log "WARN: relay_send_alert unavailable (relay-alert-lib.sh not loaded)"
+  fi
+}
+
+fail() {
+  local msg="$*"
+  log "ERROR: $msg"
+  send_failure_alert "$msg"
+  exit 1
+}
 
 [[ -d "$STORAGEBOX_ROOT" ]] || fail "missing Storagebox mount: $STORAGEBOX_ROOT"
 command -v rsync >/dev/null 2>&1 || fail "rsync missing on operator box"
 mkdir -p "$STAGING_ROOT"
-
-FAILED=0
 
 rsync_into() {
   # $1 = rsync source (host:/path/), $2 = dest dir under $STORAGEBOX_ROOT/s3/, $3 = label
@@ -62,10 +116,9 @@ rsync_into() {
   mkdir -p "$dest"
   log "rsync start ${src} -> ${dest}"
   if rsync -a --timeout=900 "$src" "$dest/"; then
-    log "rsync ok ${label} ($(find "$dest" -type f | wc -l) local files)"
+    log "rsync ok ${label} ($(find "${dest%/}/" -type f | wc -l) local files)"
   else
-    log "ERROR: rsync failed for ${label}"
-    FAILED=1
+    err "rsync failed for ${label}"
   fi
 }
 
@@ -80,14 +133,14 @@ map_flat() { # $1 = staging dir, $2 = mode (dump|base|cp), $3 = cp host id
         if [[ "$base" =~ ^(.+)-(pg-(shared|relay))-([0-9]{4})([0-9]{2})([0-9]{2})T[0-9]{4,6}[+-][0-9]{4}\.dump(\.gz)?$ ]]; then
           dest_dir="coolify/postgres/${BASH_REMATCH[2]}/${BASH_REMATCH[1]}/${BASH_REMATCH[4]}/${BASH_REMATCH[5]}/${BASH_REMATCH[6]}"
         else
-          log "ERROR: unmatched dump filename: $base"; FAILED=1; continue
+          err "unmatched dump filename: $base"; continue
         fi
         ;;
       base)
         if [[ "$base" =~ ^(pg-(shared|relay))-(base|pg_wal)-([0-9]{4})([0-9]{2})([0-9]{2})T[0-9]{4,6}[+-][0-9]{4}\.tar\.gz$ ]]; then
           dest_dir="coolify/postgres/${BASH_REMATCH[1]}/base/${BASH_REMATCH[4]}/${BASH_REMATCH[5]}/${BASH_REMATCH[6]}"
         else
-          log "ERROR: unmatched basebackup filename: $base"; FAILED=1; continue
+          err "unmatched basebackup filename: $base"; continue
         fi
         ;;
       cp)
@@ -95,7 +148,7 @@ map_flat() { # $1 = staging dir, $2 = mode (dump|base|cp), $3 = cp host id
           *.dump.gz|*.tar.gz.gpg|*.json)
             datepart="$(grep -oE '^[0-9]{8}' <<<"${base##*-${host_id}-}" || true)"
             if [[ -z "$datepart" ]]; then
-              log "ERROR: unmatched control-plane filename: $base"; FAILED=1; continue
+              err "unmatched control-plane filename: $base"; continue
             fi
             dest_dir="coolify/control-plane/${host_id}/${datepart:0:4}/${datepart:4:2}/${datepart:6:2}"
             ;;
@@ -106,9 +159,9 @@ map_flat() { # $1 = staging dir, $2 = mode (dump|base|cp), $3 = cp host id
     mkdir -p "$STORAGEBOX_ROOT/s3/$dest_dir"
     if ! cmp -s "$f" "$STORAGEBOX_ROOT/s3/$dest_dir/$base"; then
       install -m 600 "$f" "$STORAGEBOX_ROOT/s3/$dest_dir/$base" \
-        || { log "ERROR: install failed: $base"; FAILED=1; }
+        || err "install failed: $base"
     fi
-  done < <(find "$stage" -type f -print0)
+  done < <(find "${stage%/}/" -type f -print0)
 }
 
 log "mirror start (contabo-direct, t1852u)"
@@ -120,23 +173,21 @@ stage_dir() { local d="$STAGING_ROOT/$1"; mkdir -p "$d"; printf '%s' "$d"; }
 
 # 1a) daily pg dumps (flat on contabo-b) -> staging -> nested tree
 DUMPS_STAGE="$(stage_dir dumps)"
-if rsync -a --timeout=900 --include='*.dump.gz' --include='*/' --exclude='*' \
+if rsync -a --timeout=900 --include='*.dump.gz' --exclude='*' \
     "${CP_B_HOST}:/var/backups/coolify-postgres/" "$DUMPS_STAGE/"; then
-  log "rsync ok dumps ($(find "$DUMPS_STAGE" -type f | wc -l) staged)"
+  log "rsync ok dumps ($(find "${DUMPS_STAGE%/}/" -type f | wc -l) staged)"
 else
-  log "ERROR: rsync failed for dumps (contabo-b)"
-  FAILED=1
+  err "rsync failed for dumps (contabo-b)"
 fi
 map_flat "$DUMPS_STAGE" dump
 
 # 1b) weekly pg_basebackup tarballs (flat) -> staging -> <stack>/base/<date>/
 BASE_STAGE="$(stage_dir base)"
-if rsync -a --timeout=900 --include='*.tar.gz' --include='*/' --exclude='*' \
+if rsync -a --timeout=900 --include='*.tar.gz' --exclude='*' \
     "${CP_B_HOST}:/var/backups/coolify-postgres-base/" "$BASE_STAGE/"; then
-  log "rsync ok basebackup ($(find "$BASE_STAGE" -type f | wc -l) staged)"
+  log "rsync ok basebackup ($(find "${BASE_STAGE%/}/" -type f | wc -l) staged)"
 else
-  log "ERROR: rsync failed for basebackup (contabo-b)"
-  FAILED=1
+  err "rsync failed for basebackup (contabo-b)"
 fi
 map_flat "$BASE_STAGE" base
 
@@ -157,17 +208,16 @@ for spec in "${CP_A_HOST}:${CP_A_HOST_ID}" "${CP_B_HOST}:${CP_B_HOST_ID}"; do
   host="${spec%%:*}" host_id="${spec##*:}"
   CP_STAGE="$(stage_dir "cp-$host_id")"
   if rsync -a --timeout=900 --include='*.dump.gz' --include='*.tar.gz.gpg' --include='*.json' \
-      --include='*/' --exclude='*' "${host}:/var/backups/coolify-cp/" "$CP_STAGE/"; then
-    log "rsync ok control-plane ${host_id} ($(find "$CP_STAGE" -type f | wc -l) staged)"
+      --exclude='*' "${host}:/var/backups/coolify-cp/" "$CP_STAGE/"; then
+    log "rsync ok control-plane ${host_id} ($(find "${CP_STAGE%/}/" -type f | wc -l) staged)"
   else
-    log "ERROR: rsync failed for control-plane ${host_id}"
-    FAILED=1
+    err "rsync failed for control-plane ${host_id}"
   fi
   map_flat "$CP_STAGE" cp "$host_id"
 done
 
 # Bound the staging areas (the real retention lives on Storagebox + S3).
-find "$STAGING_ROOT/dumps" "$STAGING_ROOT/base" "$STAGING_ROOT"/cp-* \
+find "$STAGING_ROOT/dumps/" "$STAGING_ROOT/base/" "$STAGING_ROOT"/cp-*/ \
   -type f -mtime +8 -delete 2>/dev/null || true
 
 # 3) prune the WAL outbox on contabo-b (root-owned; keep a 3-day tail so a
@@ -178,25 +228,22 @@ if ssh -o BatchMode=yes "$CP_B_HOST" \
      && sudo -n find /var/backups/coolify-wal-outbox -mindepth 1 -type d -empty -delete"; then
   log "contabo outbox prune ok"
 else
-  log "ERROR: contabo outbox prune failed"
-  FAILED=1
+  err "contabo outbox prune failed"
 fi
 
 log "edge-tls start (edge/acme-backup.sh)"
-if [[ -x "/usr/local/sbin/acme-backup.sh" ]]; then
-  /usr/local/sbin/acme-backup.sh || { log "ERROR: acme-backup.sh failed"; FAILED=1; }
+if [[ -x "$ACME_BACKUP_BIN" ]]; then
+  "$ACME_BACKUP_BIN" || err "acme-backup.sh failed"
 else
-  log "ERROR: acme-backup.sh not found at /usr/local/sbin"
-  FAILED=1
+  err "acme-backup.sh not found at $ACME_BACKUP_BIN"
 fi
 
 log "prune start (keep 30d, apply)"
-if [[ -x "/usr/local/sbin/prune-storagebox.sh" ]]; then
-  STORAGEBOX_ROOT="$STORAGEBOX_ROOT" /usr/local/sbin/prune-storagebox.sh --apply --keep-days 30 \
-    || { log "ERROR: prune failed"; FAILED=1; }
+if [[ -x "$PRUNE_STORAGEBOX_BIN" ]]; then
+  STORAGEBOX_ROOT="$STORAGEBOX_ROOT" "$PRUNE_STORAGEBOX_BIN" --apply --keep-days 30 \
+    || err "prune failed"
 else
-  log "ERROR: prune-storagebox.sh not found"
-  FAILED=1
+  err "prune-storagebox.sh not found at $PRUNE_STORAGEBOX_BIN"
 fi
 
 if [[ "$FAILED" -ne 0 ]]; then
