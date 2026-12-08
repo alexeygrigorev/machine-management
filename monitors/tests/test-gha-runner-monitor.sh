@@ -111,10 +111,26 @@ case "$2" in
     ;;
   *"/actions/runs?status=queued"*)
     if [[ -n "${STUB_QUEUED_CREATED:-}" ]]; then
-      printf '{"workflow_runs":[{"id":999,"name":"CI","status":"queued","created_at":"%s","html_url":"https://github.com/Org/repo/actions/runs/999"}]}\n' "$STUB_QUEUED_CREATED"
+      if [[ -n "${STUB_QUEUED_WF:-}" ]]; then
+        printf '{"workflow_runs":[{"id":999,"name":"CI","status":"queued","workflow_id":%s,"head_branch":"main","event":"push","created_at":"%s","html_url":"https://github.com/Org/repo/actions/runs/999"}]}\n' "$STUB_QUEUED_WF" "$STUB_QUEUED_CREATED"
+      else
+        printf '{"workflow_runs":[{"id":999,"name":"CI","status":"queued","created_at":"%s","html_url":"https://github.com/Org/repo/actions/runs/999"}]}\n' "$STUB_QUEUED_CREATED"
+      fi
     else
       echo '{"workflow_runs":[]}'
     fi
+    ;;
+  *"/actions/runs/999/jobs"*)
+    [[ "${STUB_JOBS_FAIL:-0}" == "1" ]] && { echo "HTTP 502" >&2; exit 1; }
+    if [[ "${STUB_JOBS_COUNT:-0}" == "0" ]]; then
+      echo '{"total_count":0,"jobs":[]}'
+    else
+      echo '{"total_count":1,"jobs":[{"id":5,"status":"queued","labels":["self-hosted"]}]}'
+    fi
+    ;;
+  *"/actions/workflows/"*"/runs?branch=main&event=push&status=completed"*)
+    # STUB_NEWER_CREATED: created_at of the latest completed run of that workflow
+    printf '{"workflow_runs":[{"id":1001,"status":"completed","conclusion":"success","workflow_id":%s,"head_branch":"main","event":"push","created_at":"%s"}]}\n' "${STUB_QUEUED_WF:-0}" "${STUB_NEWER_CREATED:-2026-11-23T10:00:00Z}"
     ;;
 esac
 STUB
@@ -243,6 +259,60 @@ STUB_MAIL_LOG="$MAIL4" STUB_RECOVER_LOG="$REC4" \
 assert_eq "offline+queued>15m fails" "$rc" "1"
 assert_contains "offline runner alerted" "$(cat "$MAIL4")" "FAIL (runner-github-status)"
 assert_contains "queue wait >15m alerted" "$(cat "$MAIL4")" "FAIL (runner-queue-wait)"
+
+# ---- Test 4b: jobless queued run superseded by a newer completed run -> no alert ----
+S4B="${TMP}/s4b"; mkdir -p "$S4B"
+MAIL4B="${TMP}/mail4b.log"; : > "$MAIL4B"
+rc=0
+out="$(STUB_MAIL_LOG="$MAIL4B" STUB_RECOVER_LOG="$REC4" STUB_QUEUED_WF=77 STUB_JOBS_COUNT=0 \
+  STUB_QUEUED_CREATED="2026-11-23T06:00:00Z" STUB_NEWER_CREATED="2026-11-23T08:00:00Z" \
+  run_mon "$S4B" 2>&1)" || rc=$?
+assert_eq "superseded jobless run exits 0" "$rc" "0"
+assert_eq "superseded jobless run sends no mail" "$(wc -l < "$MAIL4B" | tr -d ' ')" "0"
+assert_contains "superseded jobless run logged" "$out" "ignoring superseded jobless queued record: Org/repo: run #999"
+assert_contains "superseded names newer run" "$out" "superseded by completed run #1001"
+assert_contains "queue OK reports ignored count" "$out" "ignored 1 superseded jobless records"
+
+# Previously alerting queue-wait state recovers once the stale record is classified
+S4R="${TMP}/s4r"; mkdir -p "$S4R"
+MAIL4R="${TMP}/mail4r.log"; : > "$MAIL4R"
+STUB_MAIL_LOG="$MAIL4R" STUB_RECOVER_LOG="$REC4" STUB_QUEUED_CREATED="2026-11-23T06:00:00Z" run_mon "$S4R" >/dev/null 2>&1 || true
+STUB_MAIL_LOG="$MAIL4R" STUB_RECOVER_LOG="$REC4" STUB_QUEUED_WF=77 STUB_QUEUED_CREATED="2026-11-23T06:00:00Z" \
+  STUB_NEWER_CREATED="2026-11-23T08:00:00Z" run_mon "$S4R" >/dev/null 2>&1 || true
+STUB_MAIL_LOG="$MAIL4R" STUB_RECOVER_LOG="$REC4" STUB_QUEUED_WF=77 STUB_QUEUED_CREATED="2026-11-23T06:00:00Z" \
+  STUB_NEWER_CREATED="2026-11-23T08:00:00Z" run_mon "$S4R" >/dev/null 2>&1 || true
+assert_eq "stale queue-wait: 1 FAIL + 1 RECOVERED, no repeats" "$(wc -l < "$MAIL4R" | tr -d ' ')" "2"
+assert_contains "stale queue-wait recovers" "$(tail -n1 "$MAIL4R")" "RECOVERED (runner-queue-wait)"
+
+# ---- Test 4c: jobless current-head run (no newer completed run) still alerts ----
+S4C="${TMP}/s4c"; mkdir -p "$S4C"
+MAIL4C="${TMP}/mail4c.log"; : > "$MAIL4C"
+rc=0
+STUB_MAIL_LOG="$MAIL4C" STUB_RECOVER_LOG="$REC4" STUB_QUEUED_WF=77 STUB_JOBS_COUNT=0 \
+  STUB_QUEUED_CREATED="2026-11-23T11:40:00Z" STUB_NEWER_CREATED="2026-11-23T10:00:00Z" \
+  run_mon "$S4C" >/dev/null 2>&1 || rc=$?
+assert_eq "current-head jobless run fails" "$rc" "1"
+assert_contains "current-head jobless run alerted" "$(cat "$MAIL4C")" "FAIL (runner-queue-wait)"
+
+# ---- Test 4d: run with an actually queued job still alerts even if a newer run completed ----
+S4D="${TMP}/s4d"; mkdir -p "$S4D"
+MAIL4D="${TMP}/mail4d.log"; : > "$MAIL4D"
+rc=0
+STUB_MAIL_LOG="$MAIL4D" STUB_RECOVER_LOG="$REC4" STUB_QUEUED_WF=77 STUB_JOBS_COUNT=1 \
+  STUB_QUEUED_CREATED="2026-11-23T06:00:00Z" STUB_NEWER_CREATED="2026-11-23T08:00:00Z" \
+  run_mon "$S4D" >/dev/null 2>&1 || rc=$?
+assert_eq "queued-job run fails" "$rc" "1"
+assert_contains "queued-job run alerted" "$(cat "$MAIL4D")" "FAIL (runner-queue-wait)"
+
+# ---- Test 4e: jobs lookup error keeps the run as a real alert ----
+S4E="${TMP}/s4e"; mkdir -p "$S4E"
+MAIL4E="${TMP}/mail4e.log"; : > "$MAIL4E"
+rc=0
+STUB_MAIL_LOG="$MAIL4E" STUB_RECOVER_LOG="$REC4" STUB_QUEUED_WF=77 STUB_JOBS_FAIL=1 \
+  STUB_QUEUED_CREATED="2026-11-23T06:00:00Z" STUB_NEWER_CREATED="2026-11-23T08:00:00Z" \
+  run_mon "$S4E" >/dev/null 2>&1 || rc=$?
+assert_eq "jobs lookup error fails" "$rc" "1"
+assert_contains "jobs lookup error alerts queue wait" "$(cat "$MAIL4E")" "FAIL (runner-queue-wait)"
 
 # ---- Test 5: GitHub API error fails loudly ----
 S5="${TMP}/s5"; mkdir -p "$S5"

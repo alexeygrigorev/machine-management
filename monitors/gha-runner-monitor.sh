@@ -17,7 +17,10 @@
 #   4. GitHub API repo-level runner status via `gh api`: every discovered
 #      runner must be online; any offline runner or API error fails loudly.
 #   5. GitHub Actions queue wait: any queued workflow run waiting longer than
-#      QUEUE_MAX_WAIT_SEC (default 900 = 15 min) fails loudly.
+#      QUEUE_MAX_WAIT_SEC (default 900 = 15 min) fails loudly. A queued run
+#      with zero jobs that a later completed run of the same workflow/branch/
+#      event already superseded is logged as INFO and not alerted (GitHub
+#      leaves such jobless records in status=queued; 63719e12).
 #
 # Alerting:
 #   - Routes via relay-alert-lib.sh (`alerts@dtcdev.click` -> `dev@dtcdev.click`),
@@ -382,6 +385,7 @@ import os
 import re
 import subprocess
 import sys
+import urllib.parse
 from types import SimpleNamespace
 
 inv_path, gh_bin = sys.argv[1], sys.argv[2]
@@ -439,9 +443,62 @@ with open(inv_path, "r", encoding="utf-8") as fh:
         host, agent, repo = parts
         expected_by_repo.setdefault(repo, []).append((host, agent))
 
+def superseded_by(repo, run, created_dt):
+    """Return id of a newer completed run that supersedes a jobless queued run.
+
+    GitHub sometimes leaves a push/workflow_run record in status=queued with
+    zero jobs after a newer run of the same workflow/branch/event has already
+    run to completion (63719e12). Such a record can never be picked up by a
+    runner, so it is not runner queue pressure. Only classify as superseded
+    when BOTH hold: the run has no jobs at all, and a later-created run of the
+    same workflow, branch and event is completed. Any lookup error keeps the
+    run as a real alert (fail loud). Current-head runs and runs that have
+    queued jobs are never suppressed.
+    """
+    run_id, wf_id = run.get("id"), run.get("workflow_id")
+    branch, event = run.get("head_branch"), run.get("event")
+    if not run_id or not wf_id or not branch or not event:
+        return None
+    j = gh_get(f"repos/{repo}/actions/runs/{run_id}/jobs?filter=all&per_page=1")
+    if j.returncode != 0:
+        return None
+    try:
+        jdata = json.loads(j.stdout)
+        if int(jdata.get("total_count", -1)) != 0 or jdata.get("jobs"):
+            return None
+    except Exception:
+        return None
+    w = gh_get(
+        f"repos/{repo}/actions/workflows/{wf_id}/runs?branch={urllib.parse.quote(branch, safe='')}"
+        f"&event={urllib.parse.quote(event, safe='')}&status=completed&per_page=10"
+    )
+    if w.returncode != 0:
+        return None
+    try:
+        wdata = json.loads(w.stdout)
+    except Exception:
+        return None
+    for other in wdata.get("workflow_runs", []):
+        if other.get("id") == run_id or other.get("status") != "completed":
+            continue
+        if other.get("workflow_id") not in (None, wf_id) or other.get("head_branch") != branch or other.get("event") != event:
+            continue
+        o_raw = other.get("created_at") or ""
+        if not o_raw:
+            continue
+        try:
+            o_dt = datetime.datetime.fromisoformat(o_raw.replace("Z", "+00:00"))
+        except Exception:
+            continue
+        if o_dt > created_dt:
+            return other.get("id")
+    return None
+
+
 api_errors = []
 offline_runners = []
 stuck_runs = []
+superseded_runs = []
 total_expected = 0
 total_online = 0
 
@@ -493,9 +550,12 @@ for repo in sorted(expected_by_repo):
                 age_sec = int(now_s - created_dt.timestamp())
                 if age_sec > max_wait_s and (max_age_s <= 0 or age_sec <= max_age_s):
                     age_min = round(age_sec / 60.0, 1)
-                    stuck_runs.append(
-                        f"{repo}: run #{run.get('id')} '{run.get('name')}' queued for {age_min}m (> {max_wait_s // 60}m) {run.get('html_url', '')}"
-                    )
+                    line = f"{repo}: run #{run.get('id')} '{run.get('name')}' queued for {age_min}m (> {max_wait_s // 60}m) {run.get('html_url', '')}"
+                    newer = superseded_by(repo, run, created_dt)
+                    if newer:
+                        superseded_runs.append(f"{line} jobs=0 superseded by completed run #{newer}")
+                    else:
+                        stuck_runs.append(line)
 
 print(json.dumps({
     "repos_checked": len(expected_by_repo),
@@ -504,6 +564,7 @@ print(json.dumps({
     "api_errors": api_errors,
     "offline_runners": offline_runners,
     "stuck_runs": stuck_runs,
+    "superseded_runs": superseded_runs,
 }))
 PY
 )" || {
@@ -513,13 +574,19 @@ PY
     return 1
   }
 
-  local repos_checked total_expected total_online api_err_count offline_count stuck_count
+  local repos_checked total_expected total_online api_err_count offline_count stuck_count superseded_count sline
   repos_checked="$(jq -r '.repos_checked' <<< "$result")"
   total_expected="$(jq -r '.total_expected' <<< "$result")"
   total_online="$(jq -r '.total_online' <<< "$result")"
   api_err_count="$(jq -r '.api_errors | length' <<< "$result")"
   offline_count="$(jq -r '.offline_runners | length' <<< "$result")"
   stuck_count="$(jq -r '.stuck_runs | length' <<< "$result")"
+  superseded_count="$(jq -r '(.superseded_runs // []) | length' <<< "$result")"
+  if [[ "$superseded_count" -gt 0 ]]; then
+    while IFS= read -r sline; do
+      log "INFO check=${queue_key}: ignoring superseded jobless queued record: ${sline}"
+    done < <(jq -r '.superseded_runs[]' <<< "$result")
+  fi
 
   if [[ "$api_err_count" -gt 0 ]]; then
     local err_lines
@@ -553,8 +620,8 @@ ${off_lines}" || true
 ${stuck_lines}" || true
     FAILED=1
   else
-    log "OK check=${queue_key}: no workflow runs queued > $(( QUEUE_MAX_WAIT_SEC / 60 ))m across ${repos_checked} repos"
-    mark_ok "$queue_key" "No workflow runs queued > $(( QUEUE_MAX_WAIT_SEC / 60 ))m across ${repos_checked} repos."
+    log "OK check=${queue_key}: no workflow runs queued > $(( QUEUE_MAX_WAIT_SEC / 60 ))m across ${repos_checked} repos (ignored ${superseded_count} superseded jobless records)"
+    mark_ok "$queue_key" "No workflow runs queued > $(( QUEUE_MAX_WAIT_SEC / 60 ))m across ${repos_checked} repos (ignored ${superseded_count} superseded jobless records)."
   fi
 }
 
