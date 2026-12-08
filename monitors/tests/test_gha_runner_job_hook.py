@@ -105,12 +105,17 @@ def test_safe_remove_refuses_non_child(tmp_path):
     assert (rdir / '_work' / 'repo' / 'repo').exists()
 
 
-def test_hook_without_runner_worker_never_fails(tmp_path):
+def test_hook_outside_managed_runner_never_fails(tmp_path):
+    # Locally there is no Runner.Worker ancestor; under GitHub-hosted CI the
+    # ancestor worker lives outside GHA_RUNNER_BASE_DIR. Both must refuse, exit 0.
+    (tmp_path / 'keep').write_text('x')
     env = dict(os.environ, GHA_RUNNER_BASE_DIR=str(tmp_path), GHA_RUNNER_PREJOB_GUARD=str(tmp_path / 'none'))
     out = subprocess.run([sys.executable, str(MON / 'gha-runner-job-cleanup.py')],
                          capture_output=True, text=True, env=env, check=False)
     assert out.returncode == 0
-    assert 'no owning Runner.Worker' in out.stdout
+    assert ('no owning Runner.Worker' in out.stdout
+            or 'runner directory outside' in out.stdout), out.stdout
+    assert (tmp_path / 'keep').read_text() == 'x'
 
 
 def test_wrapper_always_exits_zero():
