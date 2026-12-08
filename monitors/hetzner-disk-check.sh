@@ -88,6 +88,10 @@ FILL_CONFIRM_MIN_SPAN_SEC="${FILL_CONFIRM_MIN_SPAN_SEC:-1800}"
 
 ALERT_TO="${ALERT_TO:-dev@dtcdev.click}"
 ALERT_OPS_TO="${ALERT_OPS_TO:-dev@dtcdev.click}"
+ALERT_FROM="${ALERT_FROM:-alerts@dtcdev.click}"
+ALERT_FROM_NAME="${ALERT_FROM_NAME:-DTC Alerts}"
+ALERT_MSMTP_ACCOUNT="${ALERT_MSMTP_ACCOUNT:-alerts}"
+ALERT_MSMTP_BIN="${ALERT_MSMTP_BIN:-msmtp}"
 ALERT_REPEAT_MIN="${ALERT_REPEAT_MIN:-240}"
 RECOVER_NOTIFY_MIN_SEC="${RECOVER_NOTIFY_MIN_SEC:-600}"
 DIGEST_SCRIPT="${DIGEST_SCRIPT:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/ops-daily-digest.sh}"
@@ -165,6 +169,53 @@ FAILED=0
 NOW="${DISK_NOW:-$(date +%s)}"
 case "$NOW" in ''|*[!0-9]*) NOW="$(date +%s)";; esac
 
+DELIVERED_VIA="no"
+deliver_alert() {
+  # $1=name $2=to_csv $3=subject $4=body
+  local name="$1" to_csv="$2" subject="$3" body="$4"
+  DELIVERED_VIA="no"
+  if relay_send_alert "$to_csv" "$subject" "$body"; then
+    DELIVERED_VIA="relay"
+    return 0
+  fi
+  local relay_err="${RELAY_LAST_ERROR:-unknown error}"
+  log "WARN: Relay delivery failed for ${name}: ${relay_err}"
+
+  local msmtp_err="msmtp unavailable"
+  if [[ -n "${ALERT_MSMTP_BIN:-}" ]] && command -v "$ALERT_MSMTP_BIN" >/dev/null 2>&1; then
+    local to_header="${to_csv//,/, }"
+    local -a to_args=()
+    IFS=',' read -r -a to_args <<< "$to_csv"
+    local msmtp_args=()
+    [[ -n "${ALERT_MSMTP_ACCOUNT:-}" ]] && msmtp_args+=("-a" "$ALERT_MSMTP_ACCOUNT")
+    [[ -n "${ALERT_FROM:-}" ]] && msmtp_args+=("-f" "$ALERT_FROM")
+    local fallback_body="${body}
+
+[DELIVERY WARNING] Primary Relay delivery failed (${relay_err}); delivered via msmtp fallback."
+    if msmtp_err="$({
+      echo "From: ${ALERT_FROM_NAME} <${ALERT_FROM}>"
+      echo "To: ${to_header}"
+      echo "Subject: ${subject}"
+      echo ""
+      printf '%s\n' "$fallback_body"
+    } | "$ALERT_MSMTP_BIN" "${msmtp_args[@]}" -- "${to_args[@]}" 2>&1)"; then
+      DELIVERED_VIA="msmtp"
+      return 0
+    fi
+    msmtp_err="${msmtp_err//$'\r'/}"
+    msmtp_err="${msmtp_err//$'\n'/ | }"
+    msmtp_err="${msmtp_err:-msmtp exited non-zero}"
+    log "WARN: msmtp fallback delivery failed for ${name}: ${msmtp_err}"
+  fi
+
+  if command -v logger >/dev/null 2>&1; then
+    logger -t hetzner-disk-check -p user.err \
+      "ALERT delivery failed for ${name} (to=${to_csv}): relay=${relay_err}; msmtp=${msmtp_err}" \
+      2>/dev/null || true
+  fi
+  return 1
+}
+
 send_to() {
   # $1=to_csv $2=check-name $3=subject-suffix $4=body [$5=level_tag] [$6=crit_streak]
   local to_csv="$1" name="$2" subject="$3" body="$4" level_tag="${5:-}" crit_streak="${6:-0}"
@@ -218,10 +269,8 @@ send_to() {
   local full_subject="[hetzner-disk-check] ${subject} (${name})"
   local sent="no"
   to_csv="${to_csv// /,}"
-  if relay_send_alert "$to_csv" "$full_subject" "$body"; then
-    sent="relay"
-  else
-    log "WARN: Relay delivery failed for ${name}"
+  if deliver_alert "$name" "$to_csv" "$full_subject" "$body"; then
+    sent="$DELIVERED_VIA"
   fi
   log "ALERT check=${name} subject='${full_subject}' via=${sent} to=${to_csv}"
   if [[ "$is_recovery" -eq 1 ]]; then
@@ -589,10 +638,8 @@ check_drill() {
         local to_csv="${ALERT_OPS_TO// /,}"
         local full_subject="[hetzner-disk-check] RECOVERED (${name})"
         local sent="no"
-        if relay_send_alert "$to_csv" "$full_subject" "DRILL ${ts} from $(hostname): drill cleared, Relay path proved."; then
-          sent="relay"
-        else
-          log "WARN: Relay delivery failed for drill RECOVERED ${name}"
+        if deliver_alert "drill RECOVERED ${name}" "$to_csv" "$full_subject" "DRILL ${ts} from $(hostname): drill cleared, Relay path proved."; then
+          sent="$DELIVERED_VIA"
         fi
         log "ALERT check=${name} subject='${full_subject}' via=${sent} to=${to_csv}"
         if [[ "$sent" != "no" ]]; then

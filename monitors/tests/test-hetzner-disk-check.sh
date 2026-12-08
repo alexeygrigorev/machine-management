@@ -310,8 +310,10 @@ if [[ "$out" == *SKIP* ]]; then pass "T9 tmpfs excluded"; else fail "T9 tmpfs (r
 
 # ---- T10: failed send must not start the dedupe window (review FIX1) ----
 mkdir -p "$TMP/stubbin-fail"
-printf '#!/usr/bin/env bash\nexit 1\n' > "$TMP/stubbin-fail/datamailer"
-chmod +x "$TMP/stubbin-fail/datamailer"
+printf '#!/usr/bin/env bash\necho "error: This endpoint takes a client API key." >&2\nexit 1\n' > "$TMP/stubbin-fail/datamailer"
+printf '#!/usr/bin/env bash\necho "msmtp: connection refused" >&2\nexit 1\n' > "$TMP/stubbin-fail/msmtp"
+printf '#!/usr/bin/env bash\nprintf "%%s\\n" "$*" >> "${LOGGER_OUT:-/dev/null}"\nexit 0\n' > "$TMP/stubbin-fail/logger"
+chmod +x "$TMP/stubbin-fail/datamailer" "$TMP/stubbin-fail/msmtp" "$TMP/stubbin-fail/logger"
 write_vals \
   "/|ext4|$((436*GB))|$((52*GB))|29097984|20604622|/dev/nvme0n1p3"
 ST10="$(mkstate)"
@@ -321,17 +323,21 @@ ALERT_TO=prod-a@example.test
 ALERT_OPS_TO=ops@example.test
 RECOVER_NOTIFY_MIN_SEC=0
 EOF
+: > "$TMP/logger10.log"
 set +e
-STUB_VALS="$TMP/vals" HETZNER_DISK_ENV_FILE="$TMP/envT10" STATE_DIR="$ST10" SAMPLE_DIR="$ST10/samples" LOCK_FILE="$TMP/lock-t10a" MSMTP_OUT="$MAILBOX" DATAMAILER_BIN="$TMP/stubbin-fail/datamailer" PATH="$TMP/stubbin-fail:$TMP/stubbin:/usr/bin:/bin" bash "$SCRIPT" >"$TMP/o10a" 2>&1; rc10a=$?
-STUB_VALS="$TMP/vals" HETZNER_DISK_ENV_FILE="$TMP/envT10" STATE_DIR="$ST10" SAMPLE_DIR="$ST10/samples" LOCK_FILE="$TMP/lock-t10b" MSMTP_OUT="$MAILBOX" DATAMAILER_BIN="$TMP/stubbin-fail/datamailer" PATH="$TMP/stubbin-fail:$TMP/stubbin:/usr/bin:/bin" bash "$SCRIPT" >"$TMP/o10b" 2>&1; rc10b=$?
+STUB_VALS="$TMP/vals" HETZNER_DISK_ENV_FILE="$TMP/envT10" STATE_DIR="$ST10" SAMPLE_DIR="$ST10/samples" LOCK_FILE="$TMP/lock-t10a" MSMTP_OUT="$MAILBOX" LOGGER_OUT="$TMP/logger10.log" DATAMAILER_BIN="$TMP/stubbin-fail/datamailer" ALERT_MSMTP_BIN="$TMP/stubbin-fail/msmtp" PATH="$TMP/stubbin-fail:$TMP/stubbin:/usr/bin:/bin" bash "$SCRIPT" >"$TMP/o10a" 2>&1; rc10a=$?
+STUB_VALS="$TMP/vals" HETZNER_DISK_ENV_FILE="$TMP/envT10" STATE_DIR="$ST10" SAMPLE_DIR="$ST10/samples" LOCK_FILE="$TMP/lock-t10b" MSMTP_OUT="$MAILBOX" LOGGER_OUT="$TMP/logger10.log" DATAMAILER_BIN="$TMP/stubbin-fail/datamailer" ALERT_MSMTP_BIN="$TMP/stubbin-fail/msmtp" PATH="$TMP/stubbin-fail:$TMP/stubbin:/usr/bin:/bin" bash "$SCRIPT" >"$TMP/o10b" 2>&1; rc10b=$?
 set -e
 out10a="$(cat "$TMP/o10a")"; out10b="$(cat "$TMP/o10b")"
 last_alert="$(grep LAST_ALERT "$ST10/disk-root.state" | cut -d= -f2)"
 if [[ "$rc10a" -ne 0 && "$rc10b" -ne 0 && "$last_alert" == "0" \
-  && "$out10a" == *WARN*Relay*delivery*failed* && "$out10b" == *WARN*Relay*delivery*failed* ]]; then
-  pass "T10 failed send retries immediately (no 4h mute)"
+  && "$out10a" == *WARN*Relay*delivery*failed*This\ endpoint\ takes\ a\ client\ API\ key* \
+  && "$out10b" == *WARN*Relay*delivery*failed* ]] \
+  && grep -q 'This endpoint takes a client API key' "$TMP/logger10.log" \
+  && grep -q 'msmtp: connection refused' "$TMP/logger10.log"; then
+  pass "T10 failed send logs real Relay+msmtp errors, emits syslog, and retries immediately (no 4h mute)"
 else
-  fail "T10 failed-send retry (rc=$rc10a/$rc10b last=$last_alert) -- $out10a || $out10b"
+  fail "T10 failed-send retry (rc=$rc10a/$rc10b last=$last_alert) -- $out10a || $out10b || logger: $(cat "$TMP/logger10.log")"
 fi
 
 echo "---- T11/T12: step-then-flat vs sustained growth (t91e8a710) ----"
@@ -533,6 +539,41 @@ if grep -q 'level" == "WARN" || "$level" == "CRIT"' "$SCRIPT"; then
   pass "T16 root WARN and CRIT trigger rmthz-disk-gc.service"
 else
   fail "T16 root CRIT missing from rmthz-disk-gc.service trigger condition"
+fi
+
+echo "---- T17: Relay failure logs real error and falls back to msmtp (intake 26e2a207 AC2) ----"
+mkdir -p "$TMP/stubbin-fallback"
+printf '#!/usr/bin/env bash\necho "error: This endpoint takes a client API key. Operator keys must call it through the admin API" >&2\nexit 1\n' > "$TMP/stubbin-fallback/datamailer"
+cat > "$TMP/stubbin-fallback/msmtp" <<'EOF'
+#!/usr/bin/env bash
+{
+  echo "MSMTP_ARGS: $*"
+  cat
+  echo "---END---"
+} >> "${MSMTP_OUT:-/dev/null}"
+exit 0
+EOF
+chmod +x "$TMP/stubbin-fallback/datamailer" "$TMP/stubbin-fallback/msmtp"
+ST17="$(mkstate)"
+cat > "$TMP/envT17" <<EOF
+DISK_MOUNTS="/"
+ALERT_TO=dev@dtcdev.click
+ALERT_OPS_TO=dev@dtcdev.click
+RECOVER_NOTIFY_MIN_SEC=0
+EOF
+write_vals "/|ext4|$((436*GB))|$((52*GB))|29097984|20604622|/dev/nvme0n1p3"
+: > "$MAILBOX"
+set +e
+STUB_VALS="$TMP/vals" HETZNER_DISK_ENV_FILE="$TMP/envT17" STATE_DIR="$ST17" SAMPLE_DIR="$ST17/samples" LOCK_FILE="$TMP/lock-t17" MSMTP_OUT="$MAILBOX" DATAMAILER_BIN="$TMP/stubbin-fallback/datamailer" ALERT_MSMTP_BIN="$TMP/stubbin-fallback/msmtp" PATH="$TMP/stubbin-fallback:$TMP/stubbin:/usr/bin:/bin" bash "$SCRIPT" >"$TMP/o17" 2>&1; rc17=$?
+set -e
+out17="$(cat "$TMP/o17")"
+if [[ "$rc17" -ne 0 ]] \
+  && grep -q 'WARN: Relay delivery failed for disk-root: error: This endpoint takes a client API key' <<< "$out17" \
+  && grep -q 'ALERT check=disk-root .* via=msmtp to=dev@dtcdev.click' <<< "$out17" \
+  && grep -q 'Primary Relay delivery failed (error: This endpoint takes a client API key' "$MAILBOX"; then
+  pass "T17 Relay failure logs real error and delivers via msmtp fallback with delivery warning"
+else
+  fail "T17 Relay fallback (rc=$rc17) -- $out17 || mail: $(cat "$MAILBOX")"
 fi
 
 echo "---- $PASS passed, $FAILN failed ----"
