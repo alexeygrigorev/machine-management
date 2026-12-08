@@ -11,8 +11,9 @@ relay_sanitize_body() {
 
 relay_send_alert() {
   local recipients="${1// /,}" subject="$2" body="$3"
-  local recipient config bin sent=0
+  local recipient config bin sent=0 err=""
   local -a addresses=()
+  RELAY_LAST_ERROR=""
   IFS=',' read -r -a addresses <<< "$recipients"
 
   config="${RELAY_MONITOR_CONFIG:-}"
@@ -49,16 +50,26 @@ relay_send_alert() {
     fi
   fi
 
-  [[ -x "$bin" ]] || return 1
+  if [[ ! -x "$bin" ]]; then
+    RELAY_LAST_ERROR="datamailer/relay CLI binary not found or not executable"
+    return 1
+  fi
   for recipient in "${addresses[@]}"; do
     [[ -n "$recipient" ]] || continue
-    if ! printf '%s\n' "$body" | relay_sanitize_body \
+    if ! err="$(printf '%s\n' "$body" | relay_sanitize_body \
       | env -u DATAMAILER_API_KEY -u DATAMAILER_URL \
         DATAMAILER_CONFIG="$config" "$bin" send --from alerts \
-        --to "$recipient" --subject "$subject" >/dev/null 2>&1; then
+        --to "$recipient" --subject "$subject" 2>&1)"; then
+      err="${err//$'\r'/}"
+      err="${err//$'\n'/ | }"
+      RELAY_LAST_ERROR="${err:-relay CLI exited non-zero}"
       return 1
     fi
     sent=$((sent + 1))
   done
-  [[ "$sent" -gt 0 ]]
+  if [[ "$sent" -le 0 ]]; then
+    RELAY_LAST_ERROR="no recipients provided"
+    return 1
+  fi
+  return 0
 }
