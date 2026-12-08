@@ -7,8 +7,14 @@
 |-------|------|-------|
 | VictoriaMetrics `:8428` + VictoriaLogs `:9428` | contabo-a `.163` | vmui; **no Grafana** |
 | Vector | `.163` + `.141` | Docker logs → VL; host_metrics → VM |
-| Exporters | both hosts | node + cAdvisor on a and b; postgres×2 on b; a exporters bind only loopback/WireGuard |
+| Exporters | both hosts | node + cAdvisor (`obs-cadvisor/docker-compose.yml`) on a and b; postgres×2 on b; a exporters bind only loopback/WireGuard |
 | coolify-healthcheck | both | [`../monitors/`](../monitors/) → `dev@dtcdev.click` |
+
+## cAdvisor compose
+
+The live standalone `obs-cadvisor` compose template is tracked in
+[`obs-cadvisor/docker-compose.yml`](./obs-cadvisor/docker-compose.yml) (deployed at `/data/obs-cadvisor/docker-compose.yml` on both `contabo-a` and `contabo-b`).
+It sets `--docker_only=true` and `--disable_metrics=disk,diskIO,advtcp,cpuset,hugetlb,memory_numa,process,referenced_memory,resctrl,sched,tcp,udp,percpu` to avoid cgroup v2 CFS quota throttling and host CPU PSI inflation (see [`../docs/contabo-b-cpu-psi-f4-2026-12-08.md`](../docs/contabo-b-cpu-psi-f4-2026-12-08.md)).
 
 ## Retention + S3 (t1031u)
 
