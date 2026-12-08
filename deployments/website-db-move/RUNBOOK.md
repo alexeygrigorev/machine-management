@@ -23,6 +23,12 @@ two scripts after a new slot), `consistency-check.sh`, `bridge-start.sh`, `cutov
 
 ## Prerequisites for the cutover (all must be true)
 
+Status 2026-12-08 18:00 UTC: (1) PgBouncer is live: `website-pgbouncer-prod` started 17:29 UTC, prod web apps
+`d18vjytnnuq6xyzi71ulnnhk`/`nax9srpks6z7w1jgpebiuwuo` and the worker have `DATABASE_URL` on it with
+`DATABASE_POOL_MODE=transaction` since ~17:42-17:47 UTC, upstream `10.100.0.2:5432`; soak ends ~17:47 UTC 9 Dec,
+so the earliest cutover window is **10 Dec 02:00-04:00 CET**. (3) open: `READ_DATABASE_URL` still points at
+`pg-standby-shared`. (2), (4)-(8) open.
+
 1. **PgBouncer live and soaked >= 24 h** (website intake `2c77c9e3`): prod web replicas and worker reach the
    primary through `website-pgbouncer-prod` with `DATABASE_POOL_MODE=transaction`, upstream still `10.100.0.2:5432`.
    No 5xx attributable to the pooler in the soak window; `SHOW POOLS` shows no persistent `cl_waiting`.

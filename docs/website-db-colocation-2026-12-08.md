@@ -100,7 +100,22 @@ higher on the source, because sequences are not transactional and live inserts a
 - Long reads on the standby are cancelled by recovery conflicts (`hot_standby_feedback=off`, on purpose, so the
   standby never holds back vacuum on B); a full `pg_dump` was cancelled that way and replay waited up to 21.7 s
   meanwhile. Real readers of the standby before the cutover are short web reads (same as `pg-standby-shared`).
-- Lag: see the intake note "Phase 3" for the 30-minute record.
+- Lag, `pg_stat_replication` on B every 10 s, 17:10:12-17:44:12 UTC (34 min, 205 samples, always `streaming`):
+  replay_lag p50 41.9, p95 156, p99 413, max 680 ms; unreplayed bytes p50 0, p95 77 kB; slot retention max 4.07 MB
+  (cap 2 GB, ~4 h of B's ~8 MB/min WAL).
+- Full read: `pg_dump -Fc website` from the standby with replay paused for 63 s: rc 0, 304,436,506 B.
+- Preview of AC2 (30 min daytime, 17:45:54-18:15:54 UTC, SELECT 1 every 0.2 s over one persistent connection
+  with the website's credentials, from a container on the website's `coolify` network on contabo-a):
+
+  | Path | n | p50 | p90 | p95 | p99 | max | >20 ms |
+  | --- | --- | --- | --- | --- | --- | --- | --- |
+  | `pg-website` (A, same VM) | 8805 | 1.76 | 4.95 | 7.41 | 18.83 | 161 | 0.9% |
+  | `pg-shared` direct over WireGuard (B) | 7847 | 10.38 | 64.70 | 109.51 | 264.48 | 1116 | 29.7% |
+  | PgBouncer -> `pg-shared` (prod path since 17:42 UTC) | 7675 | 13.39 | 74.34 | 125.53 | 295.31 | 1073 | 36.5% |
+
+  The move cuts p95 by ~17x and p99 by ~16x. p99 meets AC2 (< 20 ms); p95 7.4 ms is still above AC2's 5 ms because
+  contabo-a also loses CPU to Contabo's hidden steal (see contabo-hidden-steal-2026-12-08.md). The cutover would not
+  close that remainder; a Contabo host change or dedicated CPUs would.
 
 ## Host changes made (2026-12-08)
 
