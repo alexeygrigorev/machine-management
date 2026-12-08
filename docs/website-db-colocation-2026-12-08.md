@@ -9,7 +9,10 @@ Hub intake: `78768c42-83fe-4579-884c-f4db9b39881f`. Decision: Alexey, 2026-12-08
 | --- | --- |
 | 0 inventory | done, **two gate findings** (below). Design as briefed (logical replication) cannot start. |
 | 1 backup | done and test-restored (below) |
-| 2-7 | **not started**. They need a decision on the revised design. Production is unchanged. |
+| decision | 2026-12-08 18:00 CET: revised design **(a)** approved; (b) pg-shared restart and (c) write pause not approved |
+| 2 standby on A | **done** 2026-12-08 17:07 UTC: `pg-website` streaming from `pg-shared` (below) |
+| 3 consistency + lag | **done**: 200/200 tables identical (counts and full-row hashes); lag record below; monitored |
+| rehearsal, cutover | **prepared, not executed**: [runbook](../deployments/website-db-move/RUNBOOK.md). Waits for the website PgBouncer step (intake `2c77c9e3`) live + 24 h soak; cutover 02:00-04:00 CET the night after |
 
 ## Inventory (2026-12-08 16:35-17:00 UTC)
 
@@ -36,7 +39,7 @@ Hub intake: `78768c42-83fe-4579-884c-f4db9b39881f`. Decision: Alexey, 2026-12-08
    connection. Any switch of the write path breaks in-use connections (5xx errors), or leaves old replicas writing to B
    while new ones write to A (split brain). Table locks on B cannot hold writes for long: the app's `lock_timeout` is 5 s.
 
-## Proposed restart-free design (awaiting sign-off)
+## Restart-free design (approved as option (a), 2026-12-08 18:00 CET)
 
 1. **Target:** a dedicated physical streaming standby on contabo-a, `pg_basebackup` from `pg-shared` over WireGuard
    with its own slot (`website_a_target`), PG 16.15, `wal_level=logical`, listening on 127.0.0.1 and the website docker
@@ -75,6 +78,30 @@ Test restore with [`restore-test.sh`](../backups/website-premigration/restore-te
 (contabo-a, no network): exit 0, all 200 table row counts identical to the snapshot counts. Two sequences were one
 higher on the source, because sequences are not transactional and live inserts arrived after the dump.
 
+## Phase 2 record (2026-12-08)
+
+- B 16:53 UTC: `SELECT pg_create_physical_replication_slot('website_a_target', true)`. Only SQL on B.
+- A 16:53:42-17:07:25 UTC: [`standby-basebackup.sh`](../deployments/website-db-move/standby-basebackup.sh)
+  (`--max-rate=20M`, `--checkpoint=spread`, `-X stream`): 10.8 min waiting for B's spread checkpoint (no load), then
+  2,091,785 kB in 2 min 55 s, rc 0; `pg_verifybackup`: verified.
+- [`standby-configure-start.sh`](../deployments/website-db-move/standby-configure-start.sh): container `pg-website`,
+  `/srv/pg-website`, `127.0.0.1:5546` + `coolify` network, `wal_level=logical`; consistent at `39/A62A25F8`,
+  streaming 17:07:51 UTC.
+- Watched every 2-3 s: datatalks.club `/health/ready`, aishippinglabs.com, relay.datatalks.club from contabo-a, 0
+  failures; B load 8.3-8.5 before data moved, 8.6-12.5 while streaming, CPU PSI peak 48% for one 10 s window, IO PSI
+  <= 1.1%. No rate change needed.
+
+## Phase 3 record (2026-12-08)
+
+- Consistency at the same LSN on both sides (`39/A8BE9858`, `39/A9093660`): row counts of all 200 `public` tables
+  identical; order-independent full-row hashes identical for all 200 tables (the bytea column of
+  `content_socialimage` hashed by md5). Sequences on A read up to 32 higher: WAL pre-logging of sequences on a standby;
+  after promotion that is a gap, never a duplicate. Tool: [`consistency-check.sh`](../deployments/website-db-move/consistency-check.sh).
+- Long reads on the standby are cancelled by recovery conflicts (`hot_standby_feedback=off`, on purpose, so the
+  standby never holds back vacuum on B); a full `pg_dump` was cancelled that way and replay waited up to 21.7 s
+  meanwhile. Real readers of the standby before the cutover are short web reads (same as `pg-standby-shared`).
+- Lag: see the intake note "Phase 3" for the 30-minute record.
+
 ## Host changes made (2026-12-08)
 
 - contabo-b: new directory `/var/backups/website-premigration-78768c42/` (backup files). Nothing else.
@@ -82,3 +109,6 @@ higher on the source, because sequences are not transactional and live inserts a
   `pg-restore-test-78768c42` (stopped) with data dir `/srv/pg-restore-test-78768c42`. Both were left in place
   because this task forbids deleting anything on the database hosts. Remove them deliberately once the migration is
   closed.
+- contabo-b (Phase 2): physical replication slot `website_a_target` (SQL only). healthcheck env `SLOT_CHECKS`.
+- contabo-a (Phase 2): container `pg-website`, data dir `/srv/pg-website`; healthcheck env `STANDBY_CHECKS`.
+- both: `/usr/local/sbin/coolify-healthcheck.sh` updated to the version with standby/slot checks.

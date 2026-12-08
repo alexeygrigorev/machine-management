@@ -1330,6 +1330,76 @@ else
   check_wal_freshness
 fi
 
+# ---- physical standby / replication slot checks (78768c42, 2026-12-08) ----
+# STANDBY_CHECKS="name=container[:max_gap_bytes[:max_silence_s]]" on the standby's
+# host (contabo-a: website=pg-website). FAIL when the instance is no longer in
+# recovery (expected only after a planned promotion: drop the entry at cutover),
+# the WAL receiver is not streaming, received-but-not-replayed WAL exceeds
+# max_gap_bytes (default 256 MiB) or nothing arrived from the primary for
+# max_silence_s (default 180 s; the sender keepalive is 30 s).
+check_pg_standby() {
+  # $1=name $2=container $3=max_gap_bytes $4=max_silence_s
+  local name="pgstandby-$1" container="$2" max_gap="${3:-268435456}" max_silence="${4:-180}" out rc
+  local q="SELECT pg_is_in_recovery(), coalesce((SELECT status FROM pg_stat_wal_receiver),'none'), coalesce(pg_wal_lsn_diff(pg_last_wal_receive_lsn(), pg_last_wal_replay_lsn()),0)::bigint, coalesce(extract(epoch FROM now()-(SELECT last_msg_receipt_time FROM pg_stat_wal_receiver))::bigint,-1)"
+  out="$(docker exec "$container" psql -U "${PGUSER_STANDBY:-pgadmin}" -d postgres -XtA -F'|' -c "$q" 2>&1)" && rc=0 || rc=$?
+  if [[ "$rc" -ne 0 ]]; then
+    log "FAIL check=${name}: query via ${container}: rc=${rc} out='${out}'"
+    send_alert "$name" "FAIL" "Standby ${container} on $(hostname) did not answer (rc=${rc}): ${out}"
+    FAILED=1; return
+  fi
+  local recovery status gap silence
+  IFS='|' read -r recovery status gap silence <<<"$(echo "$out" | tr -d '[:space:]')"
+  local why=""
+  [[ "$recovery" == "t" ]] || why="not in recovery (promoted?); remove it from STANDBY_CHECKS only after a planned cutover"
+  [[ -z "$why" && "$status" != "streaming" ]] && why="WAL receiver status '${status}' (not streaming)"
+  [[ -z "$why" && ! "$gap" =~ ^[0-9]+$ ]] && why="unparsable replay gap '${gap}'"
+  [[ -z "$why" && "$gap" -gt "$max_gap" ]] && why="replay gap ${gap} bytes > ${max_gap}"
+  [[ -z "$why" && ( ! "$silence" =~ ^[0-9]+$ || "$silence" -gt "$max_silence" ) ]] && why="no message from the primary for ${silence}s (> ${max_silence}s)"
+  if [[ -n "$why" ]]; then
+    log "FAIL check=${name}: ${why}"
+    send_alert "$name" "FAIL" "Standby ${container} on $(hostname): ${why}."
+    FAILED=1; return
+  fi
+  log "OK check=${name}: streaming, replay gap ${gap} B, last msg ${silence}s ago"
+  mark_ok "$name"
+}
+
+# SLOT_CHECKS="slot[:max_retained_bytes]" on the primary's host (contabo-b:
+# website_a_target). Container: SLOT_CHECK_CONTAINER (default PG_SHARED_CONTAINER).
+# FAIL when the slot is missing, inactive, lost/unreserved, or retains more WAL
+# than max_retained_bytes (default 1 GiB; max_slot_wal_keep_size is 2 GB).
+check_pg_slot() {
+  # $1=slot $2=max_retained_bytes
+  local slot="$1" max_ret="${2:-1073741824}" name="pgslot-$1" out rc
+  local container="${SLOT_CHECK_CONTAINER:-${PG_SHARED_CONTAINER:-}}"
+  if [[ ! "$slot" =~ ^[a-z0-9_]+$ || -z "$container" ]]; then
+    log "FAIL check=${name}: bad slot name or no SLOT_CHECK_CONTAINER/PG_SHARED_CONTAINER"
+    send_alert "$name" "FAIL" "Slot check misconfigured on $(hostname): slot='${slot}' container='${container}'."
+    FAILED=1; return
+  fi
+  local q="SELECT active, coalesce(wal_status,'-'), coalesce(pg_wal_lsn_diff(pg_current_wal_lsn(), restart_lsn),-1)::bigint FROM pg_replication_slots WHERE slot_name='${slot}'"
+  out="$(docker exec "$container" psql -U "${PGUSER_SHARED:-pgadmin}" -d postgres -XtA -F'|' -c "$q" 2>&1)" && rc=0 || rc=$?
+  if [[ "$rc" -ne 0 ]]; then
+    log "FAIL check=${name}: query via ${container}: rc=${rc} out='${out}'"
+    send_alert "$name" "FAIL" "Slot query for ${slot} via ${container} failed (rc=${rc}): ${out}"
+    FAILED=1; return
+  fi
+  local active wal_status retained why=""
+  IFS='|' read -r active wal_status retained <<<"$(echo "$out" | tr -d '[:space:]')"
+  [[ -n "$active" ]] || why="slot missing"
+  [[ -z "$why" && "$active" != "t" ]] && why="slot inactive (standby disconnected)"
+  [[ -z "$why" && ( "$wal_status" == "lost" || "$wal_status" == "unreserved" ) ]] && why="wal_status ${wal_status}"
+  [[ -z "$why" && ! "$retained" =~ ^[0-9]+$ ]] && why="unparsable retained bytes '${retained}'"
+  [[ -z "$why" && "$retained" -gt "$max_ret" ]] && why="retains ${retained} bytes of WAL > ${max_ret}"
+  if [[ -n "$why" ]]; then
+    log "FAIL check=${name}: ${why}"
+    send_alert "$name" "FAIL" "Replication slot ${slot} on $(hostname): ${why}."
+    FAILED=1; return
+  fi
+  log "OK check=${name}: active, wal_status ${wal_status}, retained ${retained} B"
+  mark_ok "$name"
+}
+
 prune_stale_checks() {
   # Prune state files for checks that are no longer configured (t1342u).
   [[ -d "$STATE_DIR" ]] || return 0
@@ -1340,6 +1410,9 @@ prune_stale_checks() {
   valid_checks["disk-root"]=1
   valid_checks["aisl-q"]=1
   valid_checks["cmp-callbacks"]=1
+  local sc
+  for sc in ${STANDBY_CHECKS:-}; do valid_checks["pgstandby-${sc%%=*}"]=1; done
+  for sc in ${SLOT_CHECKS:-}; do valid_checks["pgslot-${sc%%:*}"]=1; done
 
   local pair app entry db stack probe rest
   if [[ -n "${APP_URLS:-}" ]]; then
@@ -1381,6 +1454,15 @@ prune_stale_checks() {
     fi
   done
 }
+
+for standby_entry in ${STANDBY_CHECKS:-}; do
+  standby_spec="${standby_entry#*=}"
+  IFS=':' read -r standby_container standby_gap standby_silence <<<"$standby_spec"
+  check_pg_standby "${standby_entry%%=*}" "$standby_container" "$standby_gap" "$standby_silence"
+done
+for slot_entry in ${SLOT_CHECKS:-}; do
+  check_pg_slot "${slot_entry%%:*}" "$( [[ "$slot_entry" == *:* ]] && echo "${slot_entry#*:}" )"
+done
 
 prune_stale_checks
 

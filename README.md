@@ -14,6 +14,7 @@ keeps **thin SOP / reference pages that link here** — no duplicate heavy scrip
 
 | Path | Purpose |
 |------|---------|
+| [`deployments/website-db-move/RUNBOOK.md`](deployments/website-db-move/RUNBOOK.md) | Website DB move contabo-b -> contabo-a: `pg-website` standby, cutover (PgBouncer PAUSE/promote/RESUME), rollback, dev rehearsal, backups after the move (78768c42) |
 | [`deployments/website-development.md`](deployments/website-development.md) | Website local testing, conditional Coolify previews, and the no dedicated dev host decision (retirement prep only) |
 | [`deployments/coolify-rolling-web.md`](deployments/coolify-rolling-web.md) | Contabo public web rolling replacement, readiness assets, Traefik health checks and pre-stop drain |
 | [`deployments/aisl-qcluster.md`](deployments/aisl-qcluster.md) | AISHL Coolify worker deployment, heartbeat verification, and key decision |
