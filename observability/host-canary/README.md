@@ -5,22 +5,25 @@ how fast the VM is right now, from inside the guest, without loading it. The aim
 hidden-steal episode (see [`../../docs/contabo-hidden-steal-2026-12-08.md`](../../docs/contabo-hidden-steal-2026-12-08.md))
 with its start, end and size.
 
-A run uses one vCPU (`CPUAffinity=12`) for about 1.1 s, of which roughly 0.27 s is CPU time, so about 0.45% of one core.
+A run uses one vCPU (`CPUAffinity=12`) for about 1.1 s, of which roughly 0.27-0.38 s is CPU time on a healthy host.
+Every run is capped at `CPU_BUDGET_MS` = 450 ms of its own CPU time, interpreter start-up included, so it stays under 600 ms (1% of one core per minute) even in a slow episode.
+During an episode every CPU-bound step costs 2-5x more CPU time. The canary therefore runs the fixed loop again only while the budget still covers another run, and shortens the busy loop (150 ms at most) to the budget that is left.
+`canary_loop_runs`, `canary_gap_seconds` and `canary_budget_limited` record when that happened.
 It uses the Python standard library only. There is no `CPUQuota`, because throttling would show up as fake scheduling gaps.
 
 | Metric (label `host`) | What |
 | --- | --- |
-| `canary_loop_wall_ms{stat=min\|max}`, `canary_loop_cpu_ms{stat=min\|max}` | Wall and thread CPU time of a fixed Python loop (200k iterations, 3 runs). If both grow together, the vCPU itself got slower. If only wall time grows, the guest preempted the thread. |
-| `canary_gap_max_ms`, `canary_gap_count{over=1ms\|5ms\|20ms}`, `canary_gap_run_delay_ms` | Largest clock gap in a 150 ms busy loop ([`gap_probe.py`](../hidden-steal/gap_probe.py)). A gap with no run_delay means the time was taken below the guest. |
+| `canary_loop_wall_ms{stat=min\|max}`, `canary_loop_cpu_ms{stat=min\|max}`, `canary_loop_runs` | Wall and thread CPU time of a fixed Python loop (200k iterations, 3 runs, fewer when the CPU budget is short). If both grow together, the vCPU itself got slower. If only wall time grows, the guest preempted the thread. |
+| `canary_gap_max_ms`, `canary_gap_count{over=1ms\|5ms\|20ms}`, `canary_gap_run_delay_ms`, `canary_gap_seconds` | Largest clock step in a busy loop of up to 150 ms ([`gap_probe.py`](../hidden-steal/gap_probe.py)), including steps under 1 ms (before 2026-12-09 17:33Z it reported 0 when no gap exceeded 1 ms). Gaps over 1/5/20 ms are counted. A gap with no run_delay means the time was taken below the guest. |
 | `canary_missing_jiffies_ratio{cpu=all\|pinned}`, `canary_guest_busy_ratio{cpu=all\|pinned}` | Over the last minute: the share of expected jiffies missing from `/proc/stat` (hidden steal, from [`analyze.py`](../hidden-steal/analyze.py)), and the guest's own non-idle share (in-guest load). |
 | `canary_redis_ping_ms{stat=p50\|max}` | 20 Redis PINGs to `website-redis` over the container's own 127.0.0.1 (contabo-a only) |
 | `canary_select1_ms{stat=p50\|max}` | 20 `SELECT 1` round trips over the Postgres container's own 127.0.0.1: pg-website on A, pg-shared on B. The session is read-only. pg_hba already trusts 127.0.0.1, so no password is stored. PgBouncer is not used. |
 | `canary_ping_ms{target=peer\|third,stat=avg\|max}`, `canary_ping_loss_ratio` | 5 ICMP pings to the other host over WireGuard, and to the Hetzner host 135.181.114.209 |
-| `canary_probe_error{probe}`, `canary_self_cpu_ms`, `canary_run_seconds` | Probe health and the canary's own cost |
+| `canary_probe_error{probe}`, `canary_self_cpu_ms`, `canary_run_seconds`, `canary_budget_limited` | Probe health, the canary's own CPU time (process and children) and wall time, and whether the budget shortened this run |
 
 Redis and Postgres are reached by entering the container's network namespace (`setns`) and connecting to 127.0.0.1.
 Nothing in the containers is changed, and no `docker exec` is used. The container PID is cached in `/var/lib/host-canary`.
-`docker inspect` runs only when the cached PID is stale.
+When the cached PID is stale, the canary asks the Docker Engine API over `/var/run/docker.sock` (`GET /containers/<name>/json`, read-only), not the docker CLI, which costs 100-300 ms of CPU.
 
 ## Install, update, uninstall
 
@@ -59,6 +62,9 @@ Episodes, with the website's `cpu_ms` p50/p95 on DB-free requests (`db_n=0 dbp_n
 ssh contabo-a python3 - --from 2026-12-09T14:20Z [--to ...] [--baseline FROM,TO] < observability/host-canary/episodes.py
 ```
 
+Row `hh:mm` holds the sample the canary took at `hh:mm:30`, so an episode `[start, end)` and its website window cover the same wall-clock minutes.
+An episode that is still slow at the last minute of the range is marked as cut off (its true end is later).
+Website containers created in or up to 5 min before a window are listed, because a fresh gunicorn worker is slower; cpu_ms is then also given for warm containers only.
 A minute counts as slow when the loop's best wall time is at least 1.5x its baseline, or when Redis PING and SELECT 1 are both at least 2x theirs.
 The baseline is the 20th percentile of the range.
 Slow minutes 1 minute apart are merged, and episodes shorter than 3 minutes are dropped.

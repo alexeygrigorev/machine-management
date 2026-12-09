@@ -1,8 +1,11 @@
 """Offline tests for the host canary's measurement code (no host, no network)."""
 import importlib.util
+import os
 import pathlib
+import shutil
 import socket
 import struct
+import tempfile
 import threading
 
 HERE = pathlib.Path(__file__).parent
@@ -152,6 +155,24 @@ def test_episode_detection_merges_and_measures():
     assert (e["start"], e["end"]) == (600, 17 * 60 + 60)
     assert abs(e["inflation"]["loop"] - 2.5) < 1e-9
     assert abs(e["inflation"]["redis"] - 4.0) < 1e-9
+    assert not e["cut_start"] and not e["cut_end"]
+
+
+def test_episode_cut_off_at_end_of_range():
+    base = {"loop": 12.0, "redis": 0.1, "select1": 0.15}
+    rows = [{"t": m * 60, "loop": 30.0 if m >= 6 else 12.0} for m in range(10)]
+    (e,) = episodes.find_episodes(rows, base)
+    assert (e["start"], e["end"], e["cut_start"], e["cut_end"]) == (360, 600, False, True)
+
+
+def test_minute_rows_label_samples_with_their_own_minute():
+    # canary ran at 14:36:30 (value 1) and 14:37:30 (value 2); VM evaluates
+    # last_over_time(..[1m]) at 14:37:00 and 14:38:00
+    t0 = 1796827000 // 60 * 60  # some whole minute
+    res = [{"values": [[t0 + 60, "1"], [t0 + 120, "2"]]}]
+    cols = {}
+    episodes.minute_rows(res, "loop", t0, t0 + 120, cols)
+    assert cols == {t0: {"loop": 1.0}, t0 + 60: {"loop": 2.0}}
 
 
 def test_push_posts_prometheus_text():
@@ -175,3 +196,58 @@ def test_push_posts_prometheus_text():
     assert got["req"].startswith(b"POST /api/v1/import/prometheus HTTP/1.0\r\n")
     assert got["req"].endswith(b'\r\n\r\nm{host="a"} 1 1000\n')
     srv.close()
+
+
+def test_busy_gaps_reports_sub_threshold_max():
+    # every step is below the 1 ms threshold: no gaps, but the max step is kept
+    ticks = iter([0.0, 0.0, 0.0002, 0.0007, 0.0009, 0.0012, 1.0])
+    stats = {}
+    gaps = gap_probe.busy_gaps(0.001, clock=lambda: next(ticks), snap=lambda: (0, 0), stats=stats)
+    assert gaps == []
+    assert abs(stats["max_gap_ms"] - 0.5) < 1e-9
+
+
+def test_gap_seconds_fits_budget():
+    assert canary.gap_seconds(1000.0) == canary.GAP_SECONDS
+    assert abs(canary.gap_seconds(120.0) - 0.1) < 1e-9
+    assert canary.gap_seconds(30.0) == 0.0  # under 20 ms of spin: skip
+
+
+def test_measure_loop_stops_when_budget_is_short():
+    assert len(canary.measure_loop(runs=3, n=1000, room_ms=lambda: -1.0)) == 1
+    assert len(canary.measure_loop(runs=3, n=1000, room_ms=lambda: 1e9)) == 3
+
+
+def test_docker_api_pid_over_unix_socket():
+    d = tempfile.mkdtemp(prefix="hc-", dir="/tmp")  # AF_UNIX paths are limited to 108 bytes
+    path = os.path.join(d, "docker.sock")
+    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    srv.bind(path)
+    srv.listen(1)
+    seen = {}
+
+    def serve():
+        c, _ = srv.accept()
+        seen["req"] = c.recv(4096)
+        body = b'{"State": {"Pid": 4242, "Running": true}}'
+        c.sendall(b"HTTP/1.0 200 OK\r\nContent-Type: application/json\r\n\r\n" + body)
+        c.close()
+
+    t = threading.Thread(target=serve, daemon=True)
+    t.start()
+    assert canary.docker_api_pid("website-redis", sock=path) == "4242"
+    t.join(2)
+    assert seen["req"].startswith(b"GET /containers/website-redis/json HTTP/1.0\r\n")
+    srv.close()
+    shutil.rmtree(d)
+
+
+def test_run_dry_run_stays_within_budget(tmp_path, capsys):
+    cfg = {"host": "test", "state_dir": str(tmp_path), "cpu_budget_ms": "0"}
+    assert canary.run(cfg, dry_run=True) == 0
+    out = capsys.readouterr().out
+    # budget already spent: one loop run, no busy loop, flagged as limited
+    assert 'canary_loop_runs{host="test"} 1 ' in out
+    assert 'canary_gap_seconds{host="test"} 0 ' in out
+    assert 'canary_budget_limited{host="test"} 1 ' in out
+    assert "canary_gap_max_ms" not in out

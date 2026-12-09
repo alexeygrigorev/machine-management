@@ -21,21 +21,29 @@ def sched_snapshot():
     return int(r[1]), inv
 
 
-def busy_gaps(dur, threshold=0.001, clock=time.monotonic, snap=sched_snapshot):
-    """Spin for `dur` seconds; return [(wall_ts, gap_ms, run_delay_ms, invol)]."""
+def busy_gaps(dur, threshold=0.001, clock=time.monotonic, snap=sched_snapshot, stats=None):
+    """Spin for `dur` seconds; return [(wall_ts, gap_ms, run_delay_ms, invol)] for gaps > threshold.
+
+    If `stats` is a dict, stats["max_gap_ms"] is set to the largest clock step seen,
+    including steps below the threshold (so a clean run reports e.g. 0.05 ms, not 0)."""
     end = clock() + dur
     prev = clock()
     d0, i0 = snap()
     out = []
+    mx = 0.0
     while prev < end:
         now = clock()
         g = now - prev
+        if g > mx:
+            mx = g
         if g > threshold:
             d1, i1 = snap()
             out.append((time.time(), g * 1000, (d1 - d0) / 1e6, i1 - i0))
             d0, i0 = d1, i1
             now = clock()
         prev = now
+    if stats is not None:
+        stats["max_gap_ms"] = mx * 1000
     return out
 
 

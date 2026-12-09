@@ -4,13 +4,15 @@
 Run by host-canary.timer (pinned to one vCPU). Stdlib only. Each run records:
   * hidden steal over the last minute: jiffies missing from /proc/stat
     (observability/hidden-steal/analyze.py), and the guest's own busy share;
-  * wall and thread CPU time of a fixed Python loop (3 runs);
-  * the largest gap in a short busy loop, with the thread's run_delay
-    (observability/hidden-steal/gap_probe.py);
+  * wall and thread CPU time of a fixed Python loop (up to 3 runs);
+  * the largest gap in a short (<= 150 ms) busy loop, with the thread's
+    run_delay (observability/hidden-steal/gap_probe.py);
   * PING round trips to a Redis container over the container's own loopback;
   * SELECT 1 round trips to a Postgres container over its own loopback
     (127.0.0.1 trust in pg_hba, so no password; read-only session);
   * ICMP to the other host and to a third host.
+The run stays within CPU_BUDGET_MS of CPU (interpreter start-up included): the
+loop repeats and the busy-loop length shrink when an episode makes CPU dearer.
 Results are pushed to VictoriaMetrics (/api/v1/import/prometheus) with a
 host label and also printed as one JSON line to the journal.
 
@@ -39,6 +41,12 @@ LOOP_N = 200_000      # fixed work per loop run (~13 ms on an idle Contabo vCPU)
 LOOP_RUNS = 3
 GAP_SECONDS = 0.15
 RTT_COUNT = 20        # Redis PINGs / SELECT 1s per run
+# Hard cap on the canary's own CPU per run, interpreter start-up included.
+# 1% of one core is 600 ms per minute; during a slow episode every CPU-bound
+# step costs 2-5x more CPU time, so the loop repeats and the busy-loop length
+# shrink to fit what is left of this budget instead of growing with the episode.
+CPU_BUDGET_MS = 450.0
+GAP_MIN_SECONDS = 0.02
 
 
 # ---------------------------------------------------------------- helpers
@@ -83,19 +91,59 @@ def fixed_loop(n=LOOP_N):
     return s
 
 
-def measure_loop(runs=LOOP_RUNS, n=LOOP_N):
-    """[(wall_ms, thread_cpu_ms)] for `runs` runs of fixed_loop(n)."""
+def measure_loop(runs=LOOP_RUNS, n=LOOP_N, room_ms=None):
+    """[(wall_ms, thread_cpu_ms)] for up to `runs` runs of fixed_loop(n).
+
+    The first run always happens; a further run only if `room_ms()` (CPU budget
+    left) exceeds what the previous run cost."""
     res = []
     for _ in range(runs):
+        if res and room_ms is not None and room_ms() < res[-1][1]:
+            break
         w0, c0 = time.perf_counter(), time.thread_time()
         fixed_loop(n)
         res.append(((time.perf_counter() - w0) * 1000, (time.thread_time() - c0) * 1000))
     return res
 
 
+def self_cpu_ms():
+    """CPU time of this process and its reaped children, in ms."""
+    ru_s, ru_c = resource.getrusage(resource.RUSAGE_SELF), resource.getrusage(resource.RUSAGE_CHILDREN)
+    return 1000 * (ru_s.ru_utime + ru_s.ru_stime + ru_c.ru_utime + ru_c.ru_stime)
+
+
+def gap_seconds(room_ms, want=GAP_SECONDS, minimum=GAP_MIN_SECONDS, reserve_ms=20.0):
+    """Busy-loop length that fits the CPU budget left (a spin costs at most its wall time)."""
+    dur = min(want, (room_ms - reserve_ms) / 1000)
+    return dur if dur >= minimum else 0.0
+
+
 # ------------------------------------------------- container loopback access
+def docker_api_pid(name, sock="/var/run/docker.sock", timeout=5):
+    """State.Pid of a container from the Docker Engine API over its unix socket.
+
+    The docker CLI costs 100-300 ms of CPU per call on these hosts; one HTTP
+    request over the socket costs a few ms."""
+    if not re.match(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$", name):
+        raise RuntimeError("bad container name %r" % name)
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+        s.settimeout(timeout)
+        s.connect(sock)
+        s.sendall(("GET /containers/%s/json HTTP/1.0\r\nHost: docker\r\n\r\n" % name).encode())
+        buf = b""
+        while True:
+            chunk = s.recv(65536)
+            if not chunk:
+                break
+            buf += chunk
+    head, _, body = buf.partition(b"\r\n\r\n")
+    if b" 200 " not in head.split(b"\r\n", 1)[0]:
+        return ""
+    return str(json.loads(body)["State"]["Pid"])
+
+
 def container_pid(name, state_dir, inspect=None):
-    """PID of a running container's main process; cached to avoid docker CLI each run."""
+    """PID of a running container's main process; cached, Docker API only when stale."""
     cache = os.path.join(state_dir, "pid-%s" % name)
     try:
         pid, start = open(cache).read().split()
@@ -103,10 +151,7 @@ def container_pid(name, state_dir, inspect=None):
             return int(pid)
     except (OSError, ValueError):
         pass
-    inspect = inspect or (lambda n: subprocess.run(
-        ["docker", "inspect", "-f", "{{.State.Pid}}", n],
-        capture_output=True, text=True, timeout=10).stdout.strip())
-    pid = inspect(name)
+    pid = (inspect or docker_api_pid)(name)
     if not pid or pid == "0":
         raise RuntimeError("container %s not running" % name)
     with open(cache, "w") as f:
@@ -276,28 +321,18 @@ def run(cfg, dry_run=False):
         with open(prev_path, "w") as f:
             f.write("\n".join(cur) + "\n")
 
-    # 2. fixed CPU loop
-    loop = measure_loop()
-    walls = [w for w, _ in loop]
-    i_min, i_max = walls.index(min(walls)), walls.index(max(walls))
-    add("canary_loop_wall_ms", loop[i_min][0], stat="min")
-    add("canary_loop_wall_ms", loop[i_max][0], stat="max")
-    add("canary_loop_cpu_ms", loop[i_min][1], stat="min")
-    add("canary_loop_cpu_ms", loop[i_max][1], stat="max")
+    budget = float(cfg.get("cpu_budget_ms", CPU_BUDGET_MS))
+    room = lambda: budget - self_cpu_ms()  # noqa: E731
 
-    # 3. busy-loop scheduling gaps
-    gaps = gap_probe.busy_gaps(GAP_SECONDS)
-    add("canary_gap_max_ms", max([g for _, g, _, _ in gaps], default=0.0))
-    for thr in (1, 5, 20):
-        add("canary_gap_count", sum(1 for _, g, _, _ in gaps if g > thr), over="%dms" % thr)
-    add("canary_gap_run_delay_ms", sum(rd for _, _, rd, _ in gaps))
-
+    # 2. ICMP to the other host and a third host, in the background while the
+    #    round-trip probes run; collected before the CPU loops so the ping
+    #    processes cannot add scheduling gaps there.
     pings = {}
     for target in ("peer", "third"):
         if cfg.get(target):
             pings[target] = start_ping(cfg[target])
 
-    # 4. Redis PING over the container's loopback
+    # 3. Redis PING over the container's loopback
     if cfg.get("redis_container"):
         try:
             s = connect_in_netns(container_pid(cfg["redis_container"], state), 6379)
@@ -308,7 +343,7 @@ def run(cfg, dry_run=False):
         except Exception as e:  # noqa: BLE001 - a failed probe must not stop the others
             errors["redis"] = str(e)[:200]
 
-    # 5. SELECT 1 over the Postgres container's loopback
+    # 4. SELECT 1 over the Postgres container's loopback
     if cfg.get("pg_container"):
         try:
             s = connect_in_netns(container_pid(cfg["pg_container"], state), 5432)
@@ -320,23 +355,43 @@ def run(cfg, dry_run=False):
         except Exception as e:  # noqa: BLE001
             errors["pg"] = str(e)[:200]
 
-    # 6. ICMP to the other host and a third host
     for target, p in pings.items():
         try:
             out, _ = p.communicate(timeout=10)
         except subprocess.TimeoutExpired:
             p.kill()
-            out = ""
-        avg, mx, loss = parse_ping(out)
+            out, _ = p.communicate()
+        avg, mx, loss = parse_ping(out or "")
         add("canary_ping_ms", avg, target=target, stat="avg")
         add("canary_ping_ms", mx, target=target, stat="max")
         add("canary_ping_loss_ratio", loss, target=target)
 
+    # 5. fixed CPU loop (fewer repeats if the budget is short)
+    loop = measure_loop(room_ms=room)
+    walls = [w for w, _ in loop]
+    i_min, i_max = walls.index(min(walls)), walls.index(max(walls))
+    add("canary_loop_wall_ms", loop[i_min][0], stat="min")
+    add("canary_loop_wall_ms", loop[i_max][0], stat="max")
+    add("canary_loop_cpu_ms", loop[i_min][1], stat="min")
+    add("canary_loop_cpu_ms", loop[i_max][1], stat="max")
+    add("canary_loop_runs", float(len(loop)))
+
+    # 6. busy-loop scheduling gaps, as long as the budget allows (<= 150 ms)
+    gap_dur = gap_seconds(room())
+    add("canary_gap_seconds", gap_dur)
+    if gap_dur > 0:
+        gstats = {}
+        gaps = gap_probe.busy_gaps(gap_dur, stats=gstats)
+        add("canary_gap_max_ms", gstats["max_gap_ms"])
+        for thr in (1, 5, 20):
+            add("canary_gap_count", sum(1 for _, g, _, _ in gaps if g > thr), over="%dms" % thr)
+        add("canary_gap_run_delay_ms", sum(rd for _, _, rd, _ in gaps))
+
     for probe in ("redis", "pg"):
         if cfg.get(probe + "_container"):
             add("canary_probe_error", 1.0 if probe in errors else 0.0, probe=probe)
-    ru_s, ru_c = resource.getrusage(resource.RUSAGE_SELF), resource.getrusage(resource.RUSAGE_CHILDREN)
-    add("canary_self_cpu_ms", 1000 * (ru_s.ru_utime + ru_s.ru_stime + ru_c.ru_utime + ru_c.ru_stime))
+    add("canary_budget_limited", 1.0 if len(loop) < LOOP_RUNS or gap_dur < GAP_SECONDS else 0.0)
+    add("canary_self_cpu_ms", self_cpu_ms())
     add("canary_run_seconds", time.time() - ts)
     add("canary_cpu", float(cpu))
 
@@ -361,7 +416,8 @@ def config_from_env(env=os.environ):
             "third": "CANARY_THIRD", "pg_container": "CANARY_PG_CONTAINER",
             "pg_user": "CANARY_PG_USER", "pg_db": "CANARY_PG_DB",
             "redis_container": "CANARY_REDIS_CONTAINER", "cpu": "CANARY_CPU",
-            "pin": "CANARY_PIN", "state_dir": "CANARY_STATE_DIR"}
+            "pin": "CANARY_PIN", "state_dir": "CANARY_STATE_DIR",
+            "cpu_budget_ms": "CANARY_CPU_BUDGET_MS"}
     cfg = {k: env[v] for k, v in keys.items() if env.get(v)}
     cfg.setdefault("host", socket.gethostname())
     cfg.setdefault("vm_url", "http://127.0.0.1:8428")
