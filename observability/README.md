@@ -8,6 +8,7 @@
 | VictoriaMetrics `:8428` + VictoriaLogs `:9428` | contabo-a `.163` | vmui; **no Grafana** |
 | Vector | `.163` + `.141` | Docker logs → VL; host_metrics → VM |
 | Exporters | both hosts | node + cAdvisor (`obs-cadvisor/docker-compose.yml`) on a and b; postgres×2 on b; a exporters bind only loopback/WireGuard |
+| Host canary | both | [`host-canary/`](host-canary/): systemd timer every minute, CPU loop, busy-loop gaps, hidden steal, Redis/SELECT 1 loopback RTT, pings → VM `canary_*{host}` |
 | coolify-healthcheck | both | [`../monitors/`](../monitors/) → `dev@dtcdev.click` |
 
 ## cAdvisor compose

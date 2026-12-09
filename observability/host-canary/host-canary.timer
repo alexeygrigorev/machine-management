@@ -1,0 +1,10 @@
+[Unit]
+Description=Run the host canary every minute
+
+[Timer]
+OnCalendar=*-*-* *:*:30
+AccuracySec=1s
+Persistent=false
+
+[Install]
+WantedBy=timers.target

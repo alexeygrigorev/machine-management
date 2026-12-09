@@ -1,0 +1,177 @@
+"""Offline tests for the host canary's measurement code (no host, no network)."""
+import importlib.util
+import pathlib
+import socket
+import struct
+import threading
+
+HERE = pathlib.Path(__file__).parent
+
+
+def load(name, path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+canary = load("host_canary", HERE / "canary.py")
+episodes = load("host_canary_episodes", HERE / "episodes.py")
+gap_probe = load("hidden_steal_gap_probe", HERE.parent / "hidden-steal" / "gap_probe.py")
+
+
+def stat_lines(t, per_cpu):
+    tot = [sum(c[i] for c in per_cpu) for i in range(10)]
+    lines = ["T %s" % t, "cpu " + " ".join(map(str, tot))]
+    lines += ["cpu%d " % i + " ".join(map(str, c)) for i, c in enumerate(per_cpu)]
+    return lines
+
+
+def test_steal_metrics_missing_and_busy():
+    z = [0] * 10
+    a = stat_lines(0.0, [z, z])
+    # 60 s, 2 vCPUs: cpu0 accounts 6000 jiffies (3000 user, 3000 idle),
+    # cpu1 only 4800 (all idle) -> 1200 missing.
+    b = stat_lines(60.0, [[3000, 0, 0, 3000, 0, 0, 0, 0, 0, 0], [0, 0, 0, 4800, 0, 0, 0, 0, 0, 0]])
+    m = canary.steal_metrics(a, b, cpu=1)
+    miss_all, busy_all = m["all"]
+    assert abs(miss_all - 0.1) < 1e-9
+    assert abs(busy_all - 3000 / 10800) < 1e-9
+    miss_pinned, busy_pinned = m["pinned"]
+    assert abs(miss_pinned - 0.2) < 1e-9 and busy_pinned == 0
+
+
+def test_steal_metrics_skips_first_and_stale_samples():
+    z = [0] * 10
+    assert canary.steal_metrics([], stat_lines(1.0, [z]), cpu=0) == {}
+    assert canary.steal_metrics(stat_lines(0.0, [z]), stat_lines(3600.0, [z]), cpu=0) == {}
+
+
+def test_parse_ping():
+    out = ("--- 10.100.0.2 ping statistics ---\n"
+           "5 packets transmitted, 4 received, 20% packet loss, time 803ms\n"
+           "rtt min/avg/max/mdev = 0.950/1.234/3.500/0.400 ms\n")
+    assert canary.parse_ping(out) == (1.234, 3.5, 0.2)
+    avg, mx, loss = canary.parse_ping("5 packets transmitted, 0 received, 100% packet loss\n")
+    assert avg != avg and loss == 1.0
+
+
+def test_measure_loop_reports_wall_and_cpu():
+    res = canary.measure_loop(runs=2, n=1000)
+    assert len(res) == 2 and all(w > 0 and c >= 0 for w, c in res)
+
+
+def test_busy_gaps_with_fake_clock():
+    ticks = iter([0.0, 0.0, 0.0005, 0.010, 0.010, 0.0105, 0.031, 0.031, 1.0])
+    snaps = iter([(0, 0), (2_000_000, 1), (2_000_000, 1)])
+    gaps = gap_probe.busy_gaps(0.03, clock=lambda: next(ticks), snap=lambda: next(snaps))
+    assert [round(g, 1) for _, g, _, _ in gaps] == [9.5, 20.5]
+    assert [rd for _, _, rd, _ in gaps] == [2.0, 0.0]
+
+
+def fake_server(fn):
+    a, b = socket.socketpair()
+    t = threading.Thread(target=fn, args=(b,), daemon=True)
+    t.start()
+    return a, t
+
+
+def test_redis_rtts_against_fake_server():
+    def serve(s):
+        for _ in range(3):
+            assert s.recv(6) == b"PING\r\n"
+            s.sendall(b"+PONG\r\n")
+    c, t = fake_server(serve)
+    assert len(canary.redis_rtts(c, count=3)) == 3
+    t.join(1)
+
+
+def pg_msg(typ, body):
+    return typ + struct.pack("!I", len(body) + 4) + body
+
+
+def test_pg_trust_startup_and_select1():
+    def serve(s):
+        ln = struct.unpack("!I", s.recv(4))[0]
+        startup = s.recv(ln - 4)
+        assert b"default_transaction_read_only=on" in startup and b"pgadmin" in startup
+        s.sendall(pg_msg(b"R", struct.pack("!I", 0)) + pg_msg(b"S", b"a\0b\0") + pg_msg(b"Z", b"I"))
+        for _ in range(2):
+            assert s.recv(1) == b"Q"
+            ln = struct.unpack("!I", s.recv(4))[0]
+            assert s.recv(ln - 4) == b"SELECT 1\0"
+            s.sendall(pg_msg(b"T", b"x") + pg_msg(b"D", b"y") + pg_msg(b"C", b"SELECT 1\0")
+                      + pg_msg(b"Z", b"I"))
+        assert s.recv(1) == b"X"
+    c, t = fake_server(serve)
+    canary.pg_startup(c, "pgadmin", "postgres")
+    assert len(canary.pg_select1_rtts(c, count=2)) == 2
+    t.join(1)
+
+
+def test_pg_refuses_password_auth():
+    def serve(s):
+        ln = struct.unpack("!I", s.recv(4))[0]
+        s.recv(ln - 4)
+        s.sendall(pg_msg(b"R", struct.pack("!I", 10) + b"SCRAM-SHA-256\0\0"))
+    c, t = fake_server(serve)
+    try:
+        canary.pg_startup(c, "pgadmin", "postgres")
+    except RuntimeError as e:
+        assert "only trust" in str(e)
+    else:
+        raise AssertionError("password auth must be refused")
+
+
+def test_to_prometheus_labels_and_nan():
+    body = canary.to_prometheus("contabo-a", 1000, [
+        ("canary_loop_wall_ms", {"stat": "min"}, 12.5),
+        ("canary_redis_ping_ms", {"stat": "p50"}, float("nan"))])
+    assert body == 'canary_loop_wall_ms{host="contabo-a",stat="min"} 12.5 1000\n'
+
+
+def test_container_pid_uses_cache(tmp_path):
+    import os
+    pid = str(os.getpid())
+    calls = []
+    assert canary.container_pid("x", str(tmp_path), inspect=lambda n: calls.append(n) or pid) == int(pid)
+    assert canary.container_pid("x", str(tmp_path), inspect=lambda n: calls.append(n) or pid) == int(pid)
+    assert calls == ["x"]
+
+
+def test_episode_detection_merges_and_measures():
+    base = {"loop": 12.0, "redis": 0.1, "select1": 0.15}
+    rows = []
+    for m in range(30):
+        slow = 10 <= m < 16 or m == 17  # one-minute dip at 16 is bridged
+        rows.append({"t": m * 60, "loop": 30.0 if slow else 12.0,
+                     "redis": 0.4 if slow else 0.1, "select1": 0.15})
+    eps = episodes.find_episodes(rows, base, min_minutes=3)
+    assert len(eps) == 1
+    e = eps[0]
+    assert (e["start"], e["end"]) == (600, 17 * 60 + 60)
+    assert abs(e["inflation"]["loop"] - 2.5) < 1e-9
+    assert abs(e["inflation"]["redis"] - 4.0) < 1e-9
+
+
+def test_push_posts_prometheus_text():
+    srv = socket.socket()
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(1)
+    got = {}
+
+    def serve():
+        c, _ = srv.accept()
+        data = b""
+        while b"\r\n\r\n" not in data or not data.endswith(b"1000\n"):
+            data += c.recv(4096)
+        got["req"] = data
+        c.sendall(b"HTTP/1.1 204 No Content\r\n\r\n")
+        c.close()
+    t = threading.Thread(target=serve, daemon=True)
+    t.start()
+    canary.push("http://127.0.0.1:%d" % srv.getsockname()[1], 'm{host="a"} 1 1000\n')
+    t.join(1)
+    assert got["req"].startswith(b"POST /api/v1/import/prometheus HTTP/1.0\r\n")
+    assert got["req"].endswith(b'\r\n\r\nm{host="a"} 1 1000\n')
+    srv.close()

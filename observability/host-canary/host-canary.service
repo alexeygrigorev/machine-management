@@ -1,0 +1,18 @@
+[Unit]
+Description=Host canary: CPU loop, scheduling gaps, Redis/Postgres loopback RTT, pings -> VictoriaMetrics
+Documentation=https://github.com/alexeygrigorev/machine-management/tree/main/observability/host-canary
+After=network-online.target docker.service
+
+[Service]
+Type=oneshot
+EnvironmentFile=/etc/host-canary.env
+ExecStart=/usr/bin/python3 -I /opt/host-canary/canary.py
+# One vCPU only; the busy loops must not move between CPUs.
+CPUAffinity=12
+CPUAccounting=yes
+StateDirectory=host-canary
+TimeoutStartSec=45
+# No CPUQuota: throttling would show up as fake scheduling gaps.
+NoNewPrivileges=yes
+# No ProtectSystem/ProtectHome/PrivateTmp: each would give every run a private
+# mount namespace, and copying the hosts' Docker mount table costs ~150 ms CPU.

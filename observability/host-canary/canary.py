@@ -1,0 +1,377 @@
+#!/usr/bin/env python3
+"""Host canary: one cheap measurement per minute of how fast this VM really is.
+
+Run by host-canary.timer (pinned to one vCPU). Stdlib only. Each run records:
+  * hidden steal over the last minute: jiffies missing from /proc/stat
+    (observability/hidden-steal/analyze.py), and the guest's own busy share;
+  * wall and thread CPU time of a fixed Python loop (3 runs);
+  * the largest gap in a short busy loop, with the thread's run_delay
+    (observability/hidden-steal/gap_probe.py);
+  * PING round trips to a Redis container over the container's own loopback;
+  * SELECT 1 round trips to a Postgres container over its own loopback
+    (127.0.0.1 trust in pg_hba, so no password; read-only session);
+  * ICMP to the other host and to a third host.
+Results are pushed to VictoriaMetrics (/api/v1/import/prometheus) with a
+host label and also printed as one JSON line to the journal.
+
+usage: canary.py [--dry-run]   (config from env, see host-canary.env.example)
+"""
+import json
+import os
+import re
+import resource
+import socket
+import statistics
+import struct
+import subprocess
+import sys
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+for _p in (HERE, os.path.join(HERE, "..", "hidden-steal")):
+    if os.path.exists(os.path.join(_p, "analyze.py")):
+        sys.path.insert(0, _p)
+        break
+import analyze  # noqa: E402
+import gap_probe  # noqa: E402
+
+LOOP_N = 200_000      # fixed work per loop run (~13 ms on an idle Contabo vCPU)
+LOOP_RUNS = 3
+GAP_SECONDS = 0.15
+RTT_COUNT = 20        # Redis PINGs / SELECT 1s per run
+
+
+# ---------------------------------------------------------------- helpers
+def pct(values, p):
+    v = sorted(values)
+    if not v:
+        return float("nan")
+    return v[min(len(v) - 1, int(round(p / 100 * (len(v) - 1))))]
+
+
+def read_proc_stat(path="/proc/stat"):
+    """Return /proc/stat cpu lines in collect.sh format, prefixed with 'T <now>'."""
+    lines = ["T %.3f" % time.time()]
+    with open(path) as f:
+        lines += [l.rstrip("\n") for l in f if l.startswith("cpu")]
+    return lines
+
+
+def steal_metrics(prev_lines, cur_lines, cpu):
+    """Hidden steal and guest busy share between two read_proc_stat() samples."""
+    blocks = analyze.parse(prev_lines + cur_lines)
+    if len(blocks) != 2:
+        return {}
+    a, b = blocks
+    if b["t"] - a["t"] < 5 or b["t"] - a["t"] > 600:
+        return {}  # first run, or the previous sample is stale (reboot, outage)
+    out = {}
+    for key, name in (("cpu", "all"), ("cpu%d" % cpu, "pinned")):
+        if key not in a["cpu"] or key not in b["cpu"]:
+            continue
+        frac, _ = analyze.missing_fraction(a, b, key)
+        d = [y - x for x, y in zip(a["cpu"][key][:8], b["cpu"][key][:8])]
+        tot = sum(d)
+        out[name] = (frac, (tot - d[3] - d[4]) / tot if tot else float("nan"))
+    return out
+
+
+def fixed_loop(n=LOOP_N):
+    s = 0
+    for i in range(n):
+        s += i * i
+    return s
+
+
+def measure_loop(runs=LOOP_RUNS, n=LOOP_N):
+    """[(wall_ms, thread_cpu_ms)] for `runs` runs of fixed_loop(n)."""
+    res = []
+    for _ in range(runs):
+        w0, c0 = time.perf_counter(), time.thread_time()
+        fixed_loop(n)
+        res.append(((time.perf_counter() - w0) * 1000, (time.thread_time() - c0) * 1000))
+    return res
+
+
+# ------------------------------------------------- container loopback access
+def container_pid(name, state_dir, inspect=None):
+    """PID of a running container's main process; cached to avoid docker CLI each run."""
+    cache = os.path.join(state_dir, "pid-%s" % name)
+    try:
+        pid, start = open(cache).read().split()
+        if proc_start(pid) == start:
+            return int(pid)
+    except (OSError, ValueError):
+        pass
+    inspect = inspect or (lambda n: subprocess.run(
+        ["docker", "inspect", "-f", "{{.State.Pid}}", n],
+        capture_output=True, text=True, timeout=10).stdout.strip())
+    pid = inspect(name)
+    if not pid or pid == "0":
+        raise RuntimeError("container %s not running" % name)
+    with open(cache, "w") as f:
+        f.write("%s %s" % (pid, proc_start(pid)))
+    return int(pid)
+
+
+def proc_start(pid):
+    return open("/proc/%s/stat" % pid).read().rsplit(")", 1)[1].split()[19]
+
+
+def connect_in_netns(pid, port, timeout=3.0):
+    """TCP connect to 127.0.0.1:port inside the network namespace of `pid`."""
+    own = os.open("/proc/self/ns/net", os.O_RDONLY)
+    tgt = os.open("/proc/%d/ns/net" % pid, os.O_RDONLY)
+    try:
+        os.setns(tgt, os.CLONE_NEWNET)
+        try:
+            s = socket.create_connection(("127.0.0.1", port), timeout=timeout)
+        finally:
+            os.setns(own, os.CLONE_NEWNET)
+    finally:
+        os.close(own)
+        os.close(tgt)
+    s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    return s
+
+
+def recv_exact(s, n):
+    buf = b""
+    while len(buf) < n:
+        chunk = s.recv(n - len(buf))
+        if not chunk:
+            raise ConnectionError("connection closed")
+        buf += chunk
+    return buf
+
+
+def redis_rtts(s, count=RTT_COUNT):
+    out = []
+    for _ in range(count):
+        t0 = time.perf_counter()
+        s.sendall(b"PING\r\n")
+        resp = b""
+        while not resp.endswith(b"\r\n"):
+            chunk = s.recv(64)
+            if not chunk:
+                raise ConnectionError("redis closed")
+            resp += chunk
+        out.append((time.perf_counter() - t0) * 1000)
+        if not resp.startswith(b"+PONG"):
+            raise RuntimeError("unexpected redis reply %r" % resp[:40])
+    return out
+
+
+def pg_read_until_ready(s):
+    """Read backend messages until ReadyForQuery; return the set of message types."""
+    seen = set()
+    while True:
+        typ, ln = struct.unpack("!cI", recv_exact(s, 5))
+        body = recv_exact(s, ln - 4)
+        seen.add(typ)
+        if typ == b"R" and struct.unpack("!I", body[:4])[0] != 0:
+            raise RuntimeError("postgres asked for a password (code %d); only trust is supported"
+                               % struct.unpack("!I", body[:4])[0])
+        if typ == b"E":
+            raise RuntimeError("postgres error: %s" % body.replace(b"\0", b" ")[:200].decode(errors="replace"))
+        if typ == b"Z":
+            return seen
+
+
+def pg_startup(s, user, db):
+    params = {"user": user, "database": db, "application_name": "host-canary",
+              "options": "-c default_transaction_read_only=on -c statement_timeout=2000"}
+    body = struct.pack("!I", 196608) + b"".join(
+        k.encode() + b"\0" + v.encode() + b"\0" for k, v in params.items()) + b"\0"
+    s.sendall(struct.pack("!I", len(body) + 4) + body)
+    pg_read_until_ready(s)
+
+
+def pg_select1_rtts(s, count=RTT_COUNT):
+    q = b"SELECT 1\0"
+    msg = b"Q" + struct.pack("!I", len(q) + 4) + q
+    out = []
+    for _ in range(count):
+        t0 = time.perf_counter()
+        s.sendall(msg)
+        seen = pg_read_until_ready(s)
+        out.append((time.perf_counter() - t0) * 1000)
+        if b"D" not in seen:
+            raise RuntimeError("SELECT 1 returned no row")
+    s.sendall(b"X" + struct.pack("!I", 4))
+    return out
+
+
+# ------------------------------------------------------------------- ping
+PING_RTT = re.compile(r"= ([\d.]+)/([\d.]+)/([\d.]+)/")
+PING_LOSS = re.compile(r"([\d.]+)% packet loss")
+
+
+def parse_ping(text):
+    """(avg_ms, max_ms, loss_ratio) from `ping -q` output."""
+    loss = PING_LOSS.search(text)
+    rtt = PING_RTT.search(text)
+    return (float(rtt.group(2)) if rtt else float("nan"),
+            float(rtt.group(3)) if rtt else float("nan"),
+            float(loss.group(1)) / 100 if loss else 1.0)
+
+
+def start_ping(ip):
+    return subprocess.Popen(["ping", "-n", "-q", "-c", "5", "-i", "0.2", "-W", "1", ip],
+                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+
+
+# ------------------------------------------------------------------ output
+def to_prometheus(host, ts_ms, samples):
+    lines = []
+    for name, labels, value in samples:
+        if value != value:  # NaN
+            continue
+        lab = dict(host=host, **labels)
+        lab_s = ",".join('%s="%s"' % (k, v) for k, v in sorted(lab.items()))
+        lines.append("%s{%s} %.6g %d" % (name, lab_s, value, ts_ms))
+    return "\n".join(lines) + "\n"
+
+
+def push(vm_url, body, timeout=5):
+    """POST Prometheus text to VictoriaMetrics over a plain socket.
+
+    urllib/http.client cost ~80 ms of CPU to import on these vCPUs, which is a
+    large share of the canary's budget."""
+    m = re.match(r"http://([^/:]+)(?::(\d+))?/?$", vm_url)
+    if not m:
+        raise RuntimeError("CANARY_VM_URL must look like http://host:port")
+    data = body.encode()
+    head = ("POST /api/v1/import/prometheus HTTP/1.0\r\nHost: %s\r\n"
+            "Content-Type: text/plain\r\nContent-Length: %d\r\n\r\n" % (m.group(1), len(data)))
+    with socket.create_connection((m.group(1), int(m.group(2) or 80)), timeout=timeout) as s:
+        s.sendall(head.encode() + data)
+        status = s.recv(64).split(b" ", 2)
+    if len(status) < 2 or not status[1].startswith(b"2"):
+        raise RuntimeError("VictoriaMetrics answered %r" % b" ".join(status)[:60])
+
+
+def run(cfg, dry_run=False):
+    ts = time.time()
+    samples = []
+    errors = {}
+    add = lambda n, v, **l: samples.append((n, l, v))  # noqa: E731
+    state = cfg["state_dir"]
+    cpu = int(cfg.get("cpu", "12"))
+    if cfg.get("pin") == "1":
+        os.sched_setaffinity(0, {cpu})
+    cpu = sorted(os.sched_getaffinity(0))[0]
+
+    # 1. hidden steal over the previous minute
+    cur = read_proc_stat()
+    prev_path = os.path.join(state, "proc_stat.prev")
+    try:
+        prev = open(prev_path).read().splitlines()
+    except OSError:
+        prev = []
+    for name, (miss, busy) in steal_metrics(prev, cur, cpu).items():
+        add("canary_missing_jiffies_ratio", miss, cpu=name)
+        add("canary_guest_busy_ratio", busy, cpu=name)
+    if not dry_run:
+        with open(prev_path, "w") as f:
+            f.write("\n".join(cur) + "\n")
+
+    # 2. fixed CPU loop
+    loop = measure_loop()
+    walls = [w for w, _ in loop]
+    i_min, i_max = walls.index(min(walls)), walls.index(max(walls))
+    add("canary_loop_wall_ms", loop[i_min][0], stat="min")
+    add("canary_loop_wall_ms", loop[i_max][0], stat="max")
+    add("canary_loop_cpu_ms", loop[i_min][1], stat="min")
+    add("canary_loop_cpu_ms", loop[i_max][1], stat="max")
+
+    # 3. busy-loop scheduling gaps
+    gaps = gap_probe.busy_gaps(GAP_SECONDS)
+    add("canary_gap_max_ms", max([g for _, g, _, _ in gaps], default=0.0))
+    for thr in (1, 5, 20):
+        add("canary_gap_count", sum(1 for _, g, _, _ in gaps if g > thr), over="%dms" % thr)
+    add("canary_gap_run_delay_ms", sum(rd for _, _, rd, _ in gaps))
+
+    pings = {}
+    for target in ("peer", "third"):
+        if cfg.get(target):
+            pings[target] = start_ping(cfg[target])
+
+    # 4. Redis PING over the container's loopback
+    if cfg.get("redis_container"):
+        try:
+            s = connect_in_netns(container_pid(cfg["redis_container"], state), 6379)
+            with s:
+                r = redis_rtts(s)
+            add("canary_redis_ping_ms", statistics.median(r), stat="p50")
+            add("canary_redis_ping_ms", max(r), stat="max")
+        except Exception as e:  # noqa: BLE001 - a failed probe must not stop the others
+            errors["redis"] = str(e)[:200]
+
+    # 5. SELECT 1 over the Postgres container's loopback
+    if cfg.get("pg_container"):
+        try:
+            s = connect_in_netns(container_pid(cfg["pg_container"], state), 5432)
+            with s:
+                pg_startup(s, cfg.get("pg_user", "pgadmin"), cfg.get("pg_db", "postgres"))
+                r = pg_select1_rtts(s)
+            add("canary_select1_ms", statistics.median(r), stat="p50")
+            add("canary_select1_ms", max(r), stat="max")
+        except Exception as e:  # noqa: BLE001
+            errors["pg"] = str(e)[:200]
+
+    # 6. ICMP to the other host and a third host
+    for target, p in pings.items():
+        try:
+            out, _ = p.communicate(timeout=10)
+        except subprocess.TimeoutExpired:
+            p.kill()
+            out = ""
+        avg, mx, loss = parse_ping(out)
+        add("canary_ping_ms", avg, target=target, stat="avg")
+        add("canary_ping_ms", mx, target=target, stat="max")
+        add("canary_ping_loss_ratio", loss, target=target)
+
+    for probe in ("redis", "pg"):
+        if cfg.get(probe + "_container"):
+            add("canary_probe_error", 1.0 if probe in errors else 0.0, probe=probe)
+    ru_s, ru_c = resource.getrusage(resource.RUSAGE_SELF), resource.getrusage(resource.RUSAGE_CHILDREN)
+    add("canary_self_cpu_ms", 1000 * (ru_s.ru_utime + ru_s.ru_stime + ru_c.ru_utime + ru_c.ru_stime))
+    add("canary_run_seconds", time.time() - ts)
+    add("canary_cpu", float(cpu))
+
+    body = to_prometheus(cfg["host"], int(ts * 1000), samples)
+    summary = {"ts": round(ts, 3), "host": cfg["host"], "errors": errors,
+               **{"%s%s" % (n, "".join("_" + v for _, v in sorted(l.items()))): round(v, 3)
+                  for n, l, v in samples if v == v}}
+    print(json.dumps(summary, sort_keys=True), flush=True)
+    if dry_run:
+        sys.stdout.write(body)
+        return 0
+    try:
+        push(cfg["vm_url"], body)
+    except (OSError, RuntimeError) as e:
+        print("push to VictoriaMetrics failed: %s" % e, file=sys.stderr)
+        return 1
+    return 0
+
+
+def config_from_env(env=os.environ):
+    keys = {"host": "CANARY_HOST", "vm_url": "CANARY_VM_URL", "peer": "CANARY_PEER",
+            "third": "CANARY_THIRD", "pg_container": "CANARY_PG_CONTAINER",
+            "pg_user": "CANARY_PG_USER", "pg_db": "CANARY_PG_DB",
+            "redis_container": "CANARY_REDIS_CONTAINER", "cpu": "CANARY_CPU",
+            "pin": "CANARY_PIN", "state_dir": "CANARY_STATE_DIR"}
+    cfg = {k: env[v] for k, v in keys.items() if env.get(v)}
+    cfg.setdefault("host", socket.gethostname())
+    cfg.setdefault("vm_url", "http://127.0.0.1:8428")
+    cfg.setdefault("state_dir", env.get("STATE_DIRECTORY", "/var/lib/host-canary"))
+    return cfg
+
+
+if __name__ == "__main__":
+    dry = "--dry-run" in sys.argv[1:]
+    conf = config_from_env()
+    if dry:
+        conf["state_dir"] = os.environ.get("CANARY_STATE_DIR", "/tmp")
+    sys.exit(run(conf, dry_run=dry))
