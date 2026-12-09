@@ -293,6 +293,36 @@ class RollingTests(unittest.TestCase):
         self.assertEqual(stderr.getvalue(),
                          'website: failed (ValueError; operation=main); current public container retained.\n')
 
+    def test_unfollowed_applications_are_never_reconciled_or_awaited(self):
+        config = {'applications': [{'name': 'cmp', 'app_uuid': 'cmp-uuid'},
+                                   {'name': 'website', 'app_uuid': 'web-uuid', 'follow': False}],
+                  'assets': {}, 'base': 'local', 'token_file': 'private'}
+        stdout = io.StringIO()
+        with patch.object(rolling.sys, 'argv', ['follower', '--config', 'config', '--apply']), \
+                patch.object(rolling.Path, 'read_text', side_effect=[json.dumps(config), 'token']), \
+                patch.object(rolling, 'verify_control_plane'), \
+                patch.object(rolling, 'verify_host_assets'), \
+                patch.object(rolling, 'active_rollout', return_value=None), \
+                patch.object(rolling, 'reconcile', return_value='in-sync') as reconcile, \
+                redirect_stdout(stdout):
+            self.assertEqual(rolling.main(), 0)
+        self.assertEqual([c.args[0]['name'] for c in reconcile.call_args_list], ['cmp'])
+        self.assertNotIn('website', stdout.getvalue())
+        polled = []
+        busy = {'web-uuid': [{'status': 'in_progress'}], 'cmp-uuid': []}
+        def call(method, path, payload=None):
+            polled.append(path)
+            return busy[path.rsplit('/', 1)[1]]
+        self.assertIsNone(rolling.active_rollout(config, call))
+        self.assertEqual(polled, ['/api/v1/deployments/applications/cmp-uuid'])
+
+    def test_the_dtc_website_is_released_by_its_own_workflow(self):
+        manifest = json.loads((Path(__file__).resolve().parents[1] / 'coolify-rolling-web.json').read_text())
+        follow = {app['name']: app.get('follow', True) for app in manifest['applications']}
+        self.assertIs(follow['website'], False)
+        self.assertIs(follow['website-b'], False)
+        self.assertTrue(all(follow[name] for name in follow if not name.startswith('website')))
+
     def test_cmp_restarting_source_blocks_writes_until_healthy(self):
         config = {**self.config, 'ssh_host': 'node'}
         container = {'State': {'Status': 'restarting', 'Health': {'Status': 'unhealthy'}},
