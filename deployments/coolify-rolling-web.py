@@ -562,9 +562,20 @@ def reconcile(config, call, state=source_state, apply=False):
     return 'deployed'
 
 
+def followed_applications(config):
+    """Applications this follower releases.
+
+    ``"follow": false`` keeps an application in the manifest (the drain and
+    web-asset installers still read it) while another owner releases it: the
+    DTC website promotes from its own workflow every 30 minutes, migrating
+    replica first (DataTalksClub/website intake 0f5c8c4d).
+    """
+    return [app for app in config['applications'] if app.get('follow', True) is not False]
+
+
 def active_rollout(config, call):
     """Return the first active follower application before starting another."""
-    for app in config['applications']:
+    for app in followed_applications(config):
         response = call('GET', '/api/v1/deployments/applications/' + app['app_uuid'])
         deployments = response.get('deployments', []) if isinstance(response, dict) else response
         if any(d.get('status') in ('queued', 'in_progress') for d in deployments):
@@ -666,7 +677,7 @@ def main():
     tracked = dict(unavailable_since)
     now = time.time()
     try:
-        for app in config['applications']:
+        for app in followed_applications(config):
             name = app['name']
             try:
                 app = {**app, 'asset_hashes': config['assets']}

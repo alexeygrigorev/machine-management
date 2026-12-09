@@ -79,6 +79,7 @@
     },
     {
       "name": "website",
+      "follow": false,
       "source_kind": "github-green-main",
       "github_repository": "DataTalksClub/website",
       "github_workflow": "deploy-coolify.yml",
@@ -129,6 +130,7 @@
     },
     {
       "name": "website-b",
+      "follow": false,
       "source_kind": "github-green-main",
       "github_repository": "DataTalksClub/website",
       "github_workflow": "deploy-coolify.yml",

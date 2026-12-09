@@ -66,6 +66,17 @@ follows the healthy, actually running private web image, not the newest image
 in a registry. Existing AISHL/CMP pollers and Relay's manual production
 promotion remain the release authority. Relay dev is outside this mapping.
 
+An application with `"follow": false` stays in the manifest, so the drain
+and web-asset installers keep covering it, but the follower neither
+reconciles it nor waits on its rollouts. The DTC website (`website`,
+`website-b`) is set that way since 9 Dec 2026: DataTalksClub/website's
+`deploy-coolify-prod.yml` promotes the newest certified release every 30
+minutes, the migrating replica (`website`, web-migrate) first and ready before
+`website-b`. Following every green run had rolled production about six times
+an hour, racing the promote workflow and starting `website-b` before the
+migration it needed (website intake 0f5c8c4d). Do not turn it back on
+without retiring that schedule.
+
 Each minute the follower:
 
 1. Inspects the source container over SSH. If it is absent/unhealthy, public
