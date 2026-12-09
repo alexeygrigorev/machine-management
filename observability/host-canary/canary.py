@@ -45,8 +45,28 @@ RTT_COUNT = 20        # Redis PINGs / SELECT 1s per run
 # 1% of one core is 600 ms per minute; during a slow episode every CPU-bound
 # step costs 2-5x more CPU time, so the loop repeats and the busy-loop length
 # shrink to fit what is left of this budget instead of growing with the episode.
-CPU_BUDGET_MS = 450.0
+CPU_BUDGET_MS = 420.0
+# Backstop: past this much CPU (process and reaped children) the run stops at
+# the next check point (every tenth of a loop run, every round trip) and pushes
+# what it has measured so far. A cooperative check, not an ITIMER_PROF signal:
+# in these guests the kernel's process CPU timer lags getrusage by up to 4x
+# during an episode, so the signal fired far too late.
+CPU_HARD_CAP_MS = 520.0
 GAP_MIN_SECONDS = 0.02
+LOOP_CHUNKS = 10
+
+
+class BudgetExceeded(BaseException):
+    """Not an Exception, so the probes' error handling does not swallow it."""
+
+
+_cap_ms = [None]
+
+
+def check_cap():
+    """Raise BudgetExceeded if the run is past its hard CPU cap (no-op when unset)."""
+    if _cap_ms[0] is not None and self_cpu_ms() > _cap_ms[0]:
+        raise BudgetExceeded()
 
 
 # ---------------------------------------------------------------- helpers
@@ -84,26 +104,44 @@ def steal_metrics(prev_lines, cur_lines, cpu):
     return out
 
 
-def fixed_loop(n=LOOP_N):
+def fixed_loop(n, progress=None):
+    """Fixed work; progress["chunks"] counts finished tenths (for an aborted run)."""
     s = 0
-    for i in range(n):
-        s += i * i
+    step = n // LOOP_CHUNKS
+    for c in range(LOOP_CHUNKS):
+        for i in range(c * step, n if c == LOOP_CHUNKS - 1 else (c + 1) * step):
+            s += i * i
+        if progress is not None:
+            progress["chunks"] = c + 1
+        check_cap()
     return s
 
 
-def measure_loop(runs=LOOP_RUNS, n=LOOP_N, room_ms=None):
+def measure_loop(runs=LOOP_RUNS, n=None, room_ms=None, res=None, progress=None):
     """[(wall_ms, thread_cpu_ms)] for up to `runs` runs of fixed_loop(n).
 
     The first run always happens; a further run only if `room_ms()` (CPU budget
-    left) exceeds what the previous run cost."""
-    res = []
+    left) exceeds what the previous run cost. `res` and `progress` let a caller
+    that aborts mid-run (BudgetExceeded) see the finished runs and the partial one."""
+    n = LOOP_N if n is None else n
+    res = [] if res is None else res
+    progress = {} if progress is None else progress
     for _ in range(runs):
         if res and room_ms is not None and room_ms() < res[-1][1]:
             break
-        w0, c0 = time.perf_counter(), time.thread_time()
-        fixed_loop(n)
-        res.append(((time.perf_counter() - w0) * 1000, (time.thread_time() - c0) * 1000))
+        progress.update(chunks=0, w0=time.perf_counter(), c0=time.thread_time())
+        fixed_loop(n, progress)
+        res.append(((time.perf_counter() - progress["w0"]) * 1000, (time.thread_time() - progress["c0"]) * 1000))
     return res
+
+
+def partial_loop(progress):
+    """(wall_ms, cpu_ms) of a whole run, extrapolated from an aborted one's finished tenths."""
+    k = progress.get("chunks", 0)
+    if not k:
+        return None
+    f = LOOP_CHUNKS / k
+    return ((time.perf_counter() - progress["w0"]) * 1000 * f, (time.thread_time() - progress["c0"]) * 1000 * f)
 
 
 def self_cpu_ms():
@@ -193,6 +231,7 @@ def recv_exact(s, n):
 def redis_rtts(s, count=RTT_COUNT):
     out = []
     for _ in range(count):
+        check_cap()
         t0 = time.perf_counter()
         s.sendall(b"PING\r\n")
         resp = b""
@@ -237,6 +276,7 @@ def pg_select1_rtts(s, count=RTT_COUNT):
     msg = b"Q" + struct.pack("!I", len(q) + 4) + q
     out = []
     for _ in range(count):
+        check_cap()
         t0 = time.perf_counter()
         s.sendall(msg)
         seen = pg_read_until_ready(s)
@@ -323,74 +363,94 @@ def run(cfg, dry_run=False):
 
     budget = float(cfg.get("cpu_budget_ms", CPU_BUDGET_MS))
     room = lambda: budget - self_cpu_ms()  # noqa: E731
+    pings, loop, progress, part, gap_dur, aborted = {}, [], {}, None, 0.0, False
+    _cap_ms[0] = float(cfg.get("cpu_hard_cap_ms", CPU_HARD_CAP_MS))
+    try:
+        check_cap()
+        # 2. ICMP to the other host and a third host, in the background while the
+        #    round-trip probes run; collected before the CPU loops so the ping
+        #    processes cannot add scheduling gaps there.
+        for target in ("peer", "third"):
+            if cfg.get(target):
+                pings[target] = start_ping(cfg[target])
 
-    # 2. ICMP to the other host and a third host, in the background while the
-    #    round-trip probes run; collected before the CPU loops so the ping
-    #    processes cannot add scheduling gaps there.
-    pings = {}
-    for target in ("peer", "third"):
-        if cfg.get(target):
-            pings[target] = start_ping(cfg[target])
+        # 3. Redis PING over the container's loopback
+        if cfg.get("redis_container"):
+            try:
+                s = connect_in_netns(container_pid(cfg["redis_container"], state), 6379)
+                with s:
+                    r = redis_rtts(s)
+                add("canary_redis_ping_ms", statistics.median(r), stat="p50")
+                add("canary_redis_ping_ms", max(r), stat="max")
+            except Exception as e:  # noqa: BLE001 - a failed probe must not stop the others
+                errors["redis"] = str(e)[:200]
 
-    # 3. Redis PING over the container's loopback
-    if cfg.get("redis_container"):
-        try:
-            s = connect_in_netns(container_pid(cfg["redis_container"], state), 6379)
-            with s:
-                r = redis_rtts(s)
-            add("canary_redis_ping_ms", statistics.median(r), stat="p50")
-            add("canary_redis_ping_ms", max(r), stat="max")
-        except Exception as e:  # noqa: BLE001 - a failed probe must not stop the others
-            errors["redis"] = str(e)[:200]
+        # 4. SELECT 1 over the Postgres container's loopback
+        if cfg.get("pg_container"):
+            try:
+                s = connect_in_netns(container_pid(cfg["pg_container"], state), 5432)
+                with s:
+                    pg_startup(s, cfg.get("pg_user", "pgadmin"), cfg.get("pg_db", "postgres"))
+                    r = pg_select1_rtts(s)
+                add("canary_select1_ms", statistics.median(r), stat="p50")
+                add("canary_select1_ms", max(r), stat="max")
+            except Exception as e:  # noqa: BLE001
+                errors["pg"] = str(e)[:200]
 
-    # 4. SELECT 1 over the Postgres container's loopback
-    if cfg.get("pg_container"):
-        try:
-            s = connect_in_netns(container_pid(cfg["pg_container"], state), 5432)
-            with s:
-                pg_startup(s, cfg.get("pg_user", "pgadmin"), cfg.get("pg_db", "postgres"))
-                r = pg_select1_rtts(s)
-            add("canary_select1_ms", statistics.median(r), stat="p50")
-            add("canary_select1_ms", max(r), stat="max")
-        except Exception as e:  # noqa: BLE001
-            errors["pg"] = str(e)[:200]
+        for target, p in list(pings.items()):
+            try:
+                out, _ = p.communicate(timeout=10)
+            except subprocess.TimeoutExpired:
+                p.kill()
+                out, _ = p.communicate()
+            del pings[target]
+            avg, mx, loss = parse_ping(out or "")
+            add("canary_ping_ms", avg, target=target, stat="avg")
+            add("canary_ping_ms", mx, target=target, stat="max")
+            add("canary_ping_loss_ratio", loss, target=target)
 
-    for target, p in pings.items():
-        try:
-            out, _ = p.communicate(timeout=10)
-        except subprocess.TimeoutExpired:
+        # 5. fixed CPU loop (fewer repeats if the budget is short)
+        measure_loop(room_ms=room, res=loop, progress=progress)
+
+        # 6. busy-loop scheduling gaps, as long as both budgets allow (<= 150 ms;
+        #    a spin costs at most its wall time)
+        check_cap()
+        gap_dur = gap_seconds(min(room(), _cap_ms[0] - self_cpu_ms()))
+        if gap_dur > 0:
+            gstats = {}
+            gaps = gap_probe.busy_gaps(gap_dur, stats=gstats)
+            add("canary_gap_max_ms", gstats["max_gap_ms"])
+            for thr in (1, 5, 20):
+                add("canary_gap_count", sum(1 for _, g, _, _ in gaps if g > thr), over="%dms" % thr)
+            add("canary_gap_run_delay_ms", sum(rd for _, _, rd, _ in gaps))
+    except BudgetExceeded:
+        aborted = True
+        if not loop and progress.get("chunks", LOOP_CHUNKS) < LOOP_CHUNKS:
+            part = partial_loop(progress)
+    finally:
+        _cap_ms[0] = None
+        for p in pings.values():
             p.kill()
-            out, _ = p.communicate()
-        avg, mx, loss = parse_ping(out or "")
-        add("canary_ping_ms", avg, target=target, stat="avg")
-        add("canary_ping_ms", mx, target=target, stat="max")
-        add("canary_ping_loss_ratio", loss, target=target)
+            p.wait()
 
-    # 5. fixed CPU loop (fewer repeats if the budget is short)
-    loop = measure_loop(room_ms=room)
-    walls = [w for w, _ in loop]
-    i_min, i_max = walls.index(min(walls)), walls.index(max(walls))
-    add("canary_loop_wall_ms", loop[i_min][0], stat="min")
-    add("canary_loop_wall_ms", loop[i_max][0], stat="max")
-    add("canary_loop_cpu_ms", loop[i_min][1], stat="min")
-    add("canary_loop_cpu_ms", loop[i_max][1], stat="max")
+    if part:  # the only loop run was cut short: report it scaled to the full work
+        loop = [part]
+        add("canary_loop_partial", 1.0)
+    if loop:
+        walls = [w for w, _ in loop]
+        i_min, i_max = walls.index(min(walls)), walls.index(max(walls))
+        add("canary_loop_wall_ms", loop[i_min][0], stat="min")
+        add("canary_loop_wall_ms", loop[i_max][0], stat="max")
+        add("canary_loop_cpu_ms", loop[i_min][1], stat="min")
+        add("canary_loop_cpu_ms", loop[i_max][1], stat="max")
     add("canary_loop_runs", float(len(loop)))
-
-    # 6. busy-loop scheduling gaps, as long as the budget allows (<= 150 ms)
-    gap_dur = gap_seconds(room())
     add("canary_gap_seconds", gap_dur)
-    if gap_dur > 0:
-        gstats = {}
-        gaps = gap_probe.busy_gaps(gap_dur, stats=gstats)
-        add("canary_gap_max_ms", gstats["max_gap_ms"])
-        for thr in (1, 5, 20):
-            add("canary_gap_count", sum(1 for _, g, _, _ in gaps if g > thr), over="%dms" % thr)
-        add("canary_gap_run_delay_ms", sum(rd for _, _, rd, _ in gaps))
+    add("canary_budget_exceeded", 1.0 if aborted else 0.0)
 
     for probe in ("redis", "pg"):
         if cfg.get(probe + "_container"):
             add("canary_probe_error", 1.0 if probe in errors else 0.0, probe=probe)
-    add("canary_budget_limited", 1.0 if len(loop) < LOOP_RUNS or gap_dur < GAP_SECONDS else 0.0)
+    add("canary_budget_limited", 1.0 if aborted or len(loop) < LOOP_RUNS or gap_dur < GAP_SECONDS else 0.0)
     add("canary_self_cpu_ms", self_cpu_ms())
     add("canary_run_seconds", time.time() - ts)
     add("canary_cpu", float(cpu))
@@ -417,7 +477,7 @@ def config_from_env(env=os.environ):
             "pg_user": "CANARY_PG_USER", "pg_db": "CANARY_PG_DB",
             "redis_container": "CANARY_REDIS_CONTAINER", "cpu": "CANARY_CPU",
             "pin": "CANARY_PIN", "state_dir": "CANARY_STATE_DIR",
-            "cpu_budget_ms": "CANARY_CPU_BUDGET_MS"}
+            "cpu_budget_ms": "CANARY_CPU_BUDGET_MS", "cpu_hard_cap_ms": "CANARY_CPU_HARD_CAP_MS"}
     cfg = {k: env[v] for k, v in keys.items() if env.get(v)}
     cfg.setdefault("host", socket.gethostname())
     cfg.setdefault("vm_url", "http://127.0.0.1:8428")

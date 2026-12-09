@@ -243,7 +243,8 @@ def test_docker_api_pid_over_unix_socket():
 
 
 def test_run_dry_run_stays_within_budget(tmp_path, capsys):
-    cfg = {"host": "test", "state_dir": str(tmp_path), "cpu_budget_ms": "0"}
+    cfg = {"host": "test", "state_dir": str(tmp_path), "cpu_budget_ms": "0",
+           "cpu_hard_cap_ms": str(canary.self_cpu_ms() + 10_000)}
     assert canary.run(cfg, dry_run=True) == 0
     out = capsys.readouterr().out
     # budget already spent: one loop run, no busy loop, flagged as limited
@@ -251,3 +252,26 @@ def test_run_dry_run_stays_within_budget(tmp_path, capsys):
     assert 'canary_gap_seconds{host="test"} 0 ' in out
     assert 'canary_budget_limited{host="test"} 1 ' in out
     assert "canary_gap_max_ms" not in out
+
+
+def test_fixed_loop_chunks_do_the_same_work():
+    progress = {}
+    assert canary.fixed_loop(1003, progress) == sum(i * i for i in range(1003))
+    assert progress["chunks"] == canary.LOOP_CHUNKS
+
+
+def test_hard_cap_aborts_a_long_loop_and_reports_it_scaled(tmp_path, capsys, monkeypatch):
+    # make one loop run cost ~0.3-1 s; the cap allows only ~80 ms more CPU
+    monkeypatch.setattr(canary, "LOOP_N", 10_000_000)
+    cfg = {"host": "test", "state_dir": str(tmp_path), "cpu_budget_ms": "1e9",
+           "cpu_hard_cap_ms": str(canary.self_cpu_ms() + 80)}
+    t0 = canary.self_cpu_ms()
+    assert canary.run(cfg, dry_run=True) == 0
+    used = canary.self_cpu_ms() - t0
+    out = capsys.readouterr().out
+    assert used < 250, used  # stopped near the cap, not after the whole loop
+    assert 'canary_budget_exceeded{host="test"} 1 ' in out
+    assert 'canary_loop_partial{host="test"} 1 ' in out
+    assert 'canary_loop_runs{host="test"} 1 ' in out
+    assert 'canary_loop_wall_ms{host="test",stat="min"}' in out
+    assert canary._cap_ms[0] is None

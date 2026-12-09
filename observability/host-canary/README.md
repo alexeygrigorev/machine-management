@@ -6,9 +6,11 @@ hidden-steal episode (see [`../../docs/contabo-hidden-steal-2026-12-08.md`](../.
 with its start, end and size.
 
 A run uses one vCPU (`CPUAffinity=12`) for about 1.1 s, of which roughly 0.27-0.38 s is CPU time on a healthy host.
-Every run is capped at `CPU_BUDGET_MS` = 450 ms of its own CPU time, interpreter start-up included, so it stays under 600 ms (1% of one core per minute) even in a slow episode.
-During an episode every CPU-bound step costs 2-5x more CPU time. The canary therefore runs the fixed loop again only while the budget still covers another run, and shortens the busy loop (150 ms at most) to the budget that is left.
-`canary_loop_runs`, `canary_gap_seconds` and `canary_budget_limited` record when that happened.
+Each run is capped so it stays under 600 ms of CPU (1% of one core per minute) even in a slow episode, interpreter start-up and the ping child processes included.
+During an episode every CPU-bound step costs 2-17x more CPU time. The canary therefore runs the fixed loop again only while the soft budget (`CPU_BUDGET_MS` = 420 ms) still covers another run, and shortens the busy loop (150 ms at most) to the budget that is left.
+Past the hard cap (`CPU_HARD_CAP_MS` = 520 ms) the run stops at the next check point and pushes what it has. The check points are each tenth of a loop run and each round trip, and the measured overshoot is at most about 20 ms. A run cut short in its only loop run reports that run scaled to the full work (`canary_loop_partial`).
+The cap is checked against `getrusage`, not with an `ITIMER_PROF` signal: in these guests the kernel's process CPU timer lagged `getrusage` by up to 4x during an episode.
+`canary_loop_runs`, `canary_gap_seconds`, `canary_budget_limited` and `canary_budget_exceeded` record when that happened.
 It uses the Python standard library only. There is no `CPUQuota`, because throttling would show up as fake scheduling gaps.
 
 | Metric (label `host`) | What |
@@ -19,7 +21,7 @@ It uses the Python standard library only. There is no `CPUQuota`, because thrott
 | `canary_redis_ping_ms{stat=p50\|max}` | 20 Redis PINGs to `website-redis` over the container's own 127.0.0.1 (contabo-a only) |
 | `canary_select1_ms{stat=p50\|max}` | 20 `SELECT 1` round trips over the Postgres container's own 127.0.0.1: pg-website on A, pg-shared on B. The session is read-only. pg_hba already trusts 127.0.0.1, so no password is stored. PgBouncer is not used. |
 | `canary_ping_ms{target=peer\|third,stat=avg\|max}`, `canary_ping_loss_ratio` | 5 ICMP pings to the other host over WireGuard, and to the Hetzner host 135.181.114.209 |
-| `canary_probe_error{probe}`, `canary_self_cpu_ms`, `canary_run_seconds`, `canary_budget_limited` | Probe health, the canary's own CPU time (process and children) and wall time, and whether the budget shortened this run |
+| `canary_probe_error{probe}`, `canary_self_cpu_ms`, `canary_run_seconds`, `canary_budget_limited`, `canary_budget_exceeded`, `canary_loop_partial` | Probe health, the canary's own CPU time (process and children) and wall time, and whether the budget or the hard cap shortened this run |
 
 Redis and Postgres are reached by entering the container's network namespace (`setns`) and connecting to 127.0.0.1.
 Nothing in the containers is changed, and no `docker exec` is used. The container PID is cached in `/var/lib/host-canary`.
