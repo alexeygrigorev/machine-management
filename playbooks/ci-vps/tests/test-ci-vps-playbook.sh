@@ -45,6 +45,8 @@ dry_register="$(bash "${PLAYBOOK_DIR}/register-runners.sh" \
   --dry-run)"
 grep -q 'actions.runner.DataTalksClub-example.contabo-test-1.service' <<<"$dry_register" || fail "register --dry-run missing runner 1"
 grep -q 'actions.runner.DataTalksClub-example.contabo-test-2.service' <<<"$dry_register" || fail "register --dry-run missing runner 2"
+grep -q 'UV_CACHE_DIR=/home/gha-runner/.cache/uv-runners/contabo-test-1' <<<"$dry_register" || fail "register --dry-run missing per-runner UV_CACHE_DIR"
+grep -q '"UV_CACHE_DIR=${UV_CACHE}"' "${PLAYBOOK_DIR}/register-runners.sh" || fail "register-runners.sh does not write UV_CACHE_DIR to .env"
 pass "--dry-run checks"
 
 # 5. Missing required flags fail cleanly

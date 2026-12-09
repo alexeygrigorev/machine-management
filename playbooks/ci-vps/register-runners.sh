@@ -31,6 +31,9 @@ MEM_HIGH="6G"
 MEM_MAX="8G"
 RUNNER_USER="gha-runner"
 RUNNER_BASE_DIR="/home/gha-runner/runners"
+# One uv cache per runner: a shared ~/.cache/uv let one job's `uv cache prune`
+# delete another job's `uv run --with` environment (9 Dec 2026).
+UV_CACHE_BASE="/home/gha-runner/.cache/uv-runners"
 RUNNER_VERSION=""
 IDENTITY_FILE=""
 VERIFY_TIMEOUT="30"
@@ -171,7 +174,7 @@ if [[ "$DRY_RUN" == "1" ]]; then
   log "DRY-RUN: runner_user=${RUNNER_USER} base_dir=${RUNNER_BASE_DIR} version=${RUNNER_VERSION:-latest}"
   for name in "${RUNNER_NAMES[@]}"; do
     unit="actions.runner.${REPO_SLUG}.${name}.service"
-    log "DRY-RUN: ensure ${RUNNER_BASE_DIR}/${name}, fetch token via gh api (not logged), install/start ${unit} with 20-resilience.conf"
+    log "DRY-RUN: ensure ${RUNNER_BASE_DIR}/${name}, fetch token via gh api (not logged), install/start ${unit} with 20-resilience.conf, UV_CACHE_DIR=${UV_CACHE_BASE}/${name}"
   done
   log "DRY-RUN: verify all ${#RUNNER_NAMES[@]} runner(s) report status=online via gh api repos/${REPO}/actions/runners"
   exit 0
@@ -241,25 +244,28 @@ for name in "${RUNNER_NAMES[@]}"; do
   # Ensure .env, systemd service installation, 20-resilience.conf drop-in, and active state
   # shellcheck disable=SC2029
   ssh "${SSH_OPTS[@]}" "$HOST" \
-    "sudo -n bash -s -- '${RUNNER_USER}' '${runner_dir}' '${unit}' '${RESILIENCE_B64}'" <<'EOF'
+    "sudo -n bash -s -- '${RUNNER_USER}' '${runner_dir}' '${unit}' '${RESILIENCE_B64}' '${UV_CACHE_BASE}/${name}'" <<'EOF'
 set -euo pipefail
 RUNNER_USER="$1"
 RUNNER_DIR="$2"
 UNIT="$3"
 RESILIENCE_B64="$4"
+UV_CACHE="$5"
 
 ENV_FILE="${RUNNER_DIR}/.env"
 touch "$ENV_FILE"
 for kv in \
   "RUNNER_TOOL_CACHE=/opt/hostedtoolcache" \
   "AGENT_TOOLSDIRECTORY=/opt/hostedtoolcache" \
-  "LANG=C.UTF-8"; do
+  "LANG=C.UTF-8" \
+  "UV_CACHE_DIR=${UV_CACHE}"; do
   key="${kv%%=*}"
   if ! grep -q "^${key}=" "$ENV_FILE"; then
     printf '%s\n' "$kv" >> "$ENV_FILE"
   fi
 done
 chown "${RUNNER_USER}:${RUNNER_USER}" "$ENV_FILE"
+install -d -m 0755 -o "$RUNNER_USER" -g "$RUNNER_USER" "$(dirname "$UV_CACHE")" "$UV_CACHE"
 
 if [[ ! -f "/etc/systemd/system/${UNIT}" ]]; then
   (cd "$RUNNER_DIR" && ./svc.sh install "$RUNNER_USER")

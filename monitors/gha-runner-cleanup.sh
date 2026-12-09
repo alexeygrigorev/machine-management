@@ -10,6 +10,13 @@
 #   2. Cleans stale _work/_temp/* and _work/* directories for IDLE runners
 #      (never touching a runner with an active Runner.Worker process) and
 #      rotates old _diag/*.log files.
+#   2b. Gives every runner its own uv cache: appends
+#      UV_CACHE_DIR=<UV_CACHE_BASE>/<runner dir name> to the runner's .env when
+#      missing (the listener reads it on its next restart). A shared ~/.cache/uv
+#      let one job's `uv cache prune` delete another job's `uv run --with`
+#      environment (DataTalksClub/dataops-knowledge `No module named 'yaml'`,
+#      9 Dec 2026). At AGGRESSIVE_DISK_PCT it runs `uv cache prune` on idle
+#      runners' caches.
 #   3. When Docker is present and root disk usage exceeds DOCKER_PRUNE_PCT
 #      (default 70%), prunes unused Docker objects older than 24h.
 #   4. Every run (hourly timer) prunes the ROOTLESS Docker store of each user
@@ -59,6 +66,8 @@ PREJOB_LOCK="${PREJOB_LOCK:-/tmp/gha-runner-prejob-guard.lock}"
 DOCKER_BIN="${DOCKER_BIN:-docker}"
 RUNUSER_BIN="${RUNUSER_BIN:-runuser}"
 PRUNE_TIMEOUT_SEC="${PRUNE_TIMEOUT_SEC:-600}"
+UV_CACHE_BASE="${UV_CACHE_BASE:-/home/gha-runner/.cache/uv-runners}"
+UV_BIN="${UV_BIN:-uv}"
 
 log() { printf '%s [gha-runner-cleanup] %s\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "$*"; }
 
@@ -264,6 +273,53 @@ runner_is_busy() {
   pgrep -f "${rdir}/bin/Runner\.Worker" >/dev/null 2>&1
 }
 
+# Give a runner its own uv cache. Idempotent; never rewrites an existing value.
+# $1=runner dir
+ensure_runner_uv_cache() {
+  local rdir="$1" env_file="$1/.env" cache owner
+  [[ -f "${rdir}/.runner" || -f "$env_file" ]] || return 0
+  if [[ -f "$env_file" ]] && grep -q '^UV_CACHE_DIR=' "$env_file"; then
+    return 0
+  fi
+  cache="${UV_CACHE_BASE}/$(basename "$rdir")"
+  if [[ "$DRY_RUN" == "1" ]]; then
+    log "DRY-RUN: would set UV_CACHE_DIR=${cache} in ${env_file}"
+    return 0
+  fi
+  owner="$(stat -c '%U:%G' "$rdir")"
+  mkdir -p "$cache"
+  chown "$owner" "$UV_CACHE_BASE" "$cache" 2>/dev/null || true
+  if [[ -s "$env_file" && -n "$(tail -c1 "$env_file")" ]]; then
+    printf '\n' >> "$env_file"
+  fi
+  printf 'UV_CACHE_DIR=%s\n' "$cache" >> "$env_file"
+  chown "$owner" "$env_file" 2>/dev/null || true
+  log "SET UV_CACHE_DIR=${cache} in ${env_file} (takes effect on the next listener restart)"
+}
+
+# Prune an idle runner's own uv cache (only entries no environment uses).
+# $1=runner dir
+prune_runner_uv_cache() {
+  local rdir="$1" env_file="$1/.env" cache owner
+  [[ -f "$env_file" ]] || return 0
+  cache="$(sed -n 's/^UV_CACHE_DIR=//p' "$env_file" | tail -n1)"
+  [[ -n "$cache" && -d "$cache" ]] || return 0
+  command -v "$UV_BIN" >/dev/null 2>&1 || { log "SKIP uv cache prune for ${cache}: no ${UV_BIN}"; return 0; }
+  if [[ "$DRY_RUN" == "1" ]]; then
+    log "DRY-RUN: would run uv cache prune on ${cache}"
+    return 0
+  fi
+  owner="$(stat -c '%U' "$rdir")"
+  if [[ "$(id -un)" == "$owner" ]]; then
+    UV_CACHE_DIR="$cache" timeout "$PRUNE_TIMEOUT_SEC" "$UV_BIN" cache prune >/dev/null 2>&1 \
+      || log "WARN: uv cache prune failed for ${cache}"
+  else
+    "$RUNUSER_BIN" -u "$owner" -- env UV_CACHE_DIR="$cache" timeout "$PRUNE_TIMEOUT_SEC" "$UV_BIN" cache prune >/dev/null 2>&1 \
+      || log "WARN: uv cache prune failed for ${cache}"
+  fi
+  log "PRUNED uv cache ${cache}"
+}
+
 clean_dir_entries() {
   local target="$1" age_flag="$2" age_val="$3" label="$4"
   [[ -d "$target" ]] || return 0
@@ -314,6 +370,8 @@ cleanup_runners() {
       fi
     fi
 
+    ensure_runner_uv_cache "$rdir"
+
     # Never touch _work while a job is actively executing in this runner
     if runner_is_busy "$rdir"; then
       log "SKIP _work cleanup for busy runner ${rname}"
@@ -321,6 +379,7 @@ cleanup_runners() {
     fi
 
     if [[ "$aggressive" -eq 1 ]]; then
+      prune_runner_uv_cache "$rdir"
       clean_dir_entries "${rdir}/_work/_temp" "-mmin" "+60" "temp>60m"
       # Prune stale repo checkouts / caches in _work (excluding _tool and _temp)
       if [[ -d "${rdir}/_work" ]]; then
