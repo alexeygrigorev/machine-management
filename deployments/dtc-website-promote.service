@@ -1,0 +1,13 @@
+[Unit]
+Description=Promote the newest certified DTC website release to production (30-minute release train)
+Documentation=https://github.com/DataTalksClub/website/blob/main/_docs/runbooks/coolify-production-deployments.md
+OnFailure=dtc-website-promote-failure.service
+
+[Service]
+Type=oneshot
+# Dispatches DataTalksClub/website deploy-coolify-prod.yml; the workflow picks
+# the newest certified release, rolls the migrating replica first and runs the
+# 45-minute lag guard afterwards (scheduled=true). GitHub's own cron for that
+# workflow fired about twice a day, so this timer is the schedule.
+ExecStart=%h/.local/bin/gh workflow run deploy-coolify-prod.yml --repo DataTalksClub/website --ref main -f scheduled=true
+TimeoutStartSec=60

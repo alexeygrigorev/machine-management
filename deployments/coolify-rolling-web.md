@@ -77,6 +77,12 @@ an hour, racing the promote workflow and starting `website-b` before the
 migration it needed (website intake 0f5c8c4d). Do not turn it back on
 without retiring that schedule.
 
+The DTC website's 30-minute release train is `dtc-website-promote.timer`
+(minutes 07 and 37; install with `deployments/install-dtc-website-promote.sh`).
+It dispatches DataTalksClub/website `deploy-coolify-prod.yml` with
+`scheduled=true`, because GitHub's own cron for that workflow fired about
+twice a day. A failed dispatch emails dev@dtcdev.click.
+
 Each minute the follower:
 
 1. Inspects the source container over SSH. If it is absent/unhealthy, public
