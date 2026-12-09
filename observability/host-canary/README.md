@@ -41,6 +41,8 @@ It also installs [`hosts/<host>.env`](hosts/) as `/etc/host-canary.env`, plus `h
 It enables the service (`WantedBy=multi-user.target`, `Restart=always`, so it survives a reboot) and restarts it.
 The service is one long-lived process (`canary.py --serve`) that measures at hh:mm:30 every minute. Each run's CPU is counted from the start of that run. The earlier oneshot service with `host-canary.timer` (until 2026-12-09 18:40Z) paid Python start-up every minute, which cost 400-600 ms of CPU in the worst minutes of an episode. The install script removes that timer.
 
+Measured cost of the long-lived service: systemd `CPUUsageNSec` was 6.41 s on contabo-a and 4.18 s on contabo-b from 18:39:54Z to 19:04:50Z (about 25 min), so 0.43% and 0.28% of one core.
+
 Dry run (measures and prints, pushes nothing, writes no state). Run it on a host:
 
 ```bash
