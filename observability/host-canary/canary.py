@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Host canary: one cheap measurement per minute of how fast this VM really is.
 
-Run by host-canary.timer (pinned to one vCPU). Stdlib only. Each run records:
+Run by host-canary.service (canary.py --serve, pinned to one vCPU). Stdlib only. Each run records:
   * hidden steal over the last minute: jiffies missing from /proc/stat
     (observability/hidden-steal/analyze.py), and the guest's own busy share;
   * wall and thread CPU time of a fixed Python loop (up to 3 runs);
@@ -16,7 +16,10 @@ loop repeats and the busy-loop length shrink when an episode makes CPU dearer.
 Results are pushed to VictoriaMetrics (/api/v1/import/prometheus) with a
 host label and also printed as one JSON line to the journal.
 
-usage: canary.py [--dry-run]   (config from env, see host-canary.env.example)
+usage: canary.py --serve     run every minute at hh:mm:30 (host-canary.service)
+       canary.py             one run
+       canary.py --dry-run   one run, print only, push nothing, write no state
+(config from env, see hosts/*.env)
 """
 import json
 import os
@@ -402,6 +405,7 @@ def push(vm_url, body, timeout=5):
 
 def run(cfg, dry_run=False):
     ts = time.time()
+    base_cpu = self_cpu_ms()  # budgets count this run only (serve() runs many in one process)
     samples = []
     errors = {}
     add = lambda n, v, **l: samples.append((n, l, v))  # noqa: E731
@@ -425,10 +429,10 @@ def run(cfg, dry_run=False):
         with open(prev_path, "w") as f:
             f.write("\n".join(cur) + "\n")
 
-    budget = float(cfg.get("cpu_budget_ms", CPU_BUDGET_MS))
+    budget = base_cpu + float(cfg.get("cpu_budget_ms", CPU_BUDGET_MS))
     room = lambda: budget - self_cpu_ms()  # noqa: E731
     loop, progress, part, gap_dur, aborted = [], {}, None, 0.0, False
-    _cap_ms[0] = float(cfg.get("cpu_hard_cap_ms", CPU_HARD_CAP_MS))
+    _cap_ms[0] = base_cpu + float(cfg.get("cpu_hard_cap_ms", CPU_HARD_CAP_MS))
     try:
         check_cap()
         # 3. Redis PING over the container's loopback
@@ -507,7 +511,7 @@ def run(cfg, dry_run=False):
         if cfg.get(probe + "_container"):
             add("canary_probe_error", 1.0 if probe in errors else 0.0, probe=probe)
     add("canary_budget_limited", 1.0 if aborted or len(loop) < LOOP_RUNS or gap_dur < GAP_SECONDS else 0.0)
-    add("canary_self_cpu_ms", self_cpu_ms())
+    add("canary_self_cpu_ms", self_cpu_ms() - base_cpu)
     add("canary_run_seconds", time.time() - ts)
     add("canary_cpu", float(cpu))
 
@@ -541,9 +545,34 @@ def config_from_env(env=os.environ):
     return cfg
 
 
+def next_run_at(now, second=30):
+    """Next hh:mm:<second> at least half a second after `now`."""
+    t = now // 60 * 60 + second
+    return t if t > now + 0.5 else t + 60
+
+
+def serve(cfg, sleep=time.sleep, clock=time.time, runs=None):
+    """Run once a minute at hh:mm:30 in this one process (host-canary.service).
+
+    A long-lived process pays Python start-up once. Started every minute by a
+    timer instead, start-up alone cost 400-600 ms of CPU in the worst minutes of
+    an episode, and no in-process cap can bound that."""
+    n = 0
+    while runs is None or n < runs:
+        sleep(max(0.0, next_run_at(clock()) - clock()))
+        try:
+            run(cfg)
+        except Exception as e:  # noqa: BLE001 - keep measuring next minute
+            print("canary run failed: %r" % e, file=sys.stderr, flush=True)
+        n += 1
+
+
 if __name__ == "__main__":
-    dry = "--dry-run" in sys.argv[1:]
+    args = sys.argv[1:]
     conf = config_from_env()
-    if dry:
+    if "--dry-run" in args:
         conf["state_dir"] = os.environ.get("CANARY_STATE_DIR", "/tmp")
-    sys.exit(run(conf, dry_run=dry))
+        sys.exit(run(conf, dry_run=True))
+    if "--serve" in args:
+        serve(conf)
+    sys.exit(run(conf))

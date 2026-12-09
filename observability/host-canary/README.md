@@ -6,9 +6,9 @@ hidden-steal episode (see [`../../docs/contabo-hidden-steal-2026-12-08.md`](../.
 with its start, end and size.
 
 A run uses one vCPU (`CPUAffinity=12`) for about 1.1 s, of which roughly 0.22-0.30 s is CPU time on a healthy host.
-Each run is capped so it stays under 600 ms of CPU (1% of one core per minute) even in a slow episode, interpreter start-up included. There are no child processes: ICMP is sent from the canary itself over a raw socket. The `ping` children it used before cost 8-70 ms of CPU per run, and the cap could not see that CPU.
-During an episode every CPU-bound step costs 2-17x more CPU time. The canary therefore runs the fixed loop again only while the soft budget (`CPU_BUDGET_MS` = 330 ms) still covers another run, and shortens the busy loop (100 ms at most, 150 ms before 2026-12-09 18:30Z) to the budget that is left.
-Past the hard cap (`CPU_HARD_CAP_MS` = 400 ms) the run stops at the next check point and pushes what it has. The check points are each tenth of a loop run, each round trip and each ICMP wait. Interpreter start-up before the first check cannot be capped, so the hard cap leaves room for it. A run cut short in its only loop run reports that run scaled to the full work (`canary_loop_partial`).
+Each run is capped so it stays under 600 ms of CPU (1% of one core per minute) even in a slow episode. There are no child processes: ICMP is sent from the canary itself over a raw socket. The `ping` children it used before cost 8-70 ms of CPU per run, and the cap could not see that CPU.
+During an episode every CPU-bound step costs 2-17x more CPU time. The canary therefore runs the fixed loop again only while the soft budget (`CPU_BUDGET_MS` = 330 ms) still covers another run, and shortens the busy loop (100 ms at most, 150 ms before 2026-12-09 18:23Z) to the budget that is left.
+Past the hard cap (`CPU_HARD_CAP_MS` = 400 ms) the run stops at the next check point and pushes what it has. The check points are each tenth of a loop run, each round trip and each ICMP wait. Interpreter start-up happens once, when the service starts. A run cut short in its only loop run reports that run scaled to the full work (`canary_loop_partial`).
 The cap is checked against `getrusage`, not with an `ITIMER_PROF` signal: in these guests the kernel's process CPU timer lagged `getrusage` by up to 4x during an episode.
 `canary_loop_runs`, `canary_gap_seconds`, `canary_budget_limited` and `canary_budget_exceeded` record when that happened.
 It uses the Python standard library only. There is no `CPUQuota`, because throttling would show up as fake scheduling gaps.
@@ -33,12 +33,13 @@ From a machine-management checkout with `ssh contabo-a` / `ssh contabo-b` (passw
 
 ```bash
 observability/host-canary/install.sh contabo-a    # also: contabo-b; re-run to update
-observability/host-canary/uninstall.sh contabo-a  # stops the timer, removes units, /opt/host-canary, /etc/host-canary.env
+observability/host-canary/uninstall.sh contabo-a  # stops the service, removes the unit, /opt/host-canary, /etc/host-canary.env
 ```
 
 The install script copies `canary.py`, `../hidden-steal/analyze.py` and `../hidden-steal/gap_probe.py` to `/opt/host-canary/`.
-It also installs [`hosts/<host>.env`](hosts/) as `/etc/host-canary.env`, plus `host-canary.service` and `host-canary.timer`.
-It enables the timer (`WantedBy=timers.target`, so it survives a reboot) and runs the service once.
+It also installs [`hosts/<host>.env`](hosts/) as `/etc/host-canary.env`, plus `host-canary.service`.
+It enables the service (`WantedBy=multi-user.target`, `Restart=always`, so it survives a reboot) and restarts it.
+The service is one long-lived process (`canary.py --serve`) that measures at hh:mm:30 every minute. Each run's CPU is counted from the start of that run. The earlier oneshot service with `host-canary.timer` (until 2026-12-09 18:40Z) paid Python start-up every minute, which cost 400-600 ms of CPU in the worst minutes of an episode. The install script removes that timer.
 
 Dry run (measures and prints, pushes nothing, writes no state). Run it on a host:
 

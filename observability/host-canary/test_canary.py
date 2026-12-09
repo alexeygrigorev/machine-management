@@ -252,7 +252,7 @@ def test_docker_api_pid_over_unix_socket():
 
 def test_run_dry_run_stays_within_budget(tmp_path, capsys):
     cfg = {"host": "test", "state_dir": str(tmp_path), "cpu_budget_ms": "0",
-           "cpu_hard_cap_ms": str(canary.self_cpu_ms() + 10_000)}
+           "cpu_hard_cap_ms": "10000"}
     assert canary.run(cfg, dry_run=True) == 0
     out = capsys.readouterr().out
     # budget already spent: one loop run, no busy loop, flagged as limited
@@ -272,7 +272,7 @@ def test_hard_cap_aborts_a_long_loop_and_reports_it_scaled(tmp_path, capsys, mon
     # make one loop run cost ~0.3-1 s; the cap allows only ~80 ms more CPU
     monkeypatch.setattr(canary, "LOOP_N", 10_000_000)
     cfg = {"host": "test", "state_dir": str(tmp_path), "cpu_budget_ms": "1e9",
-           "cpu_hard_cap_ms": str(canary.self_cpu_ms() + 80)}
+           "cpu_hard_cap_ms": "80"}
     t0 = canary.self_cpu_ms()
     assert canary.run(cfg, dry_run=True) == 0
     used = canary.self_cpu_ms() - t0
@@ -300,3 +300,29 @@ def test_cap_tripping_after_the_last_tenth_keeps_the_complete_run(tmp_path, caps
     assert 'canary_loop_runs{host="test"} 1 ' in out
     assert 'canary_budget_exceeded{host="test"} 1 ' in out
     assert "canary_loop_partial" not in out
+
+
+def test_next_run_at_is_the_next_half_minute():
+    assert canary.next_run_at(120.0) == 150
+    assert canary.next_run_at(149.8) == 210  # too close: skip to the next minute
+    assert canary.next_run_at(151.0) == 210
+
+
+def test_serve_runs_each_minute_and_survives_a_failing_run(monkeypatch, capsys):
+    now = [100.0]
+    slept, calls = [], []
+
+    def fake_sleep(d):
+        slept.append(round(d, 3))
+        now[0] += d
+
+    def fake_run(cfg):
+        calls.append(now[0])
+        now[0] += 1.2
+        if len(calls) == 1:
+            raise RuntimeError("boom")
+
+    monkeypatch.setattr(canary, "run", fake_run)
+    canary.serve({}, sleep=fake_sleep, clock=lambda: now[0], runs=3)
+    assert calls == [150.0, 210.0, 270.0]
+    assert "canary run failed" in capsys.readouterr().err

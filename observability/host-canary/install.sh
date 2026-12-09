@@ -11,10 +11,14 @@ for f in "$R/canary.py" "$R/../hidden-steal/analyze.py" "$R/../hidden-steal/gap_
 done
 ssh "$h" 'sudo -n tee /etc/host-canary.env >/dev/null' < "$R/hosts/$h.env"
 ssh "$h" 'sudo -n tee /etc/systemd/system/host-canary.service >/dev/null' < "$R/host-canary.service"
-ssh "$h" 'sudo -n tee /etc/systemd/system/host-canary.timer >/dev/null' < "$R/host-canary.timer"
-ssh "$h" 'sudo -n chmod 644 /opt/host-canary/*.py /etc/host-canary.env
+# Before 2026-12-09 the canary was a oneshot service started by host-canary.timer.
+ssh "$h" 'if [ -e /etc/systemd/system/host-canary.timer ]; then
+    sudo -n systemctl disable --now host-canary.timer
+    sudo -n rm -f /etc/systemd/system/host-canary.timer
+  fi
+  sudo -n chmod 644 /opt/host-canary/*.py /etc/host-canary.env
   sudo -n python3 -m compileall -q /opt/host-canary
   sudo -n systemctl daemon-reload
-  sudo -n systemctl enable --now host-canary.timer
-  sudo -n systemctl start host-canary.service
-  sudo -n systemctl --no-pager --lines=3 status host-canary.service | tail -4'
+  sudo -n systemctl enable host-canary.service
+  sudo -n systemctl restart host-canary.service
+  sudo -n systemctl --no-pager --lines=0 status host-canary.service | head -3'
