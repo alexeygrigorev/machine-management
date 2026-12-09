@@ -425,8 +425,8 @@ def run(cfg, dry_run=False):
             add("canary_gap_run_delay_ms", sum(rd for _, _, rd, _ in gaps))
     except BudgetExceeded:
         aborted = True
-        if not loop and progress.get("chunks", LOOP_CHUNKS) < LOOP_CHUNKS:
-            part = partial_loop(progress)
+        if not loop and progress.get("chunks"):
+            part = partial_loop(progress)  # exact if the cap tripped after the last tenth
     finally:
         _cap_ms[0] = None
         for p in pings.values():
@@ -435,7 +435,8 @@ def run(cfg, dry_run=False):
 
     if part:  # the only loop run was cut short: report it scaled to the full work
         loop = [part]
-        add("canary_loop_partial", 1.0)
+        if progress["chunks"] < LOOP_CHUNKS:
+            add("canary_loop_partial", 1.0)
     if loop:
         walls = [w for w, _ in loop]
         i_min, i_max = walls.index(min(walls)), walls.index(max(walls))

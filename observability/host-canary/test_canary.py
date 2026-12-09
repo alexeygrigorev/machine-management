@@ -275,3 +275,20 @@ def test_hard_cap_aborts_a_long_loop_and_reports_it_scaled(tmp_path, capsys, mon
     assert 'canary_loop_runs{host="test"} 1 ' in out
     assert 'canary_loop_wall_ms{host="test",stat="min"}' in out
     assert canary._cap_ms[0] is None
+
+
+def test_cap_tripping_after_the_last_tenth_keeps_the_complete_run(tmp_path, capsys, monkeypatch):
+    calls = []
+
+    def check():  # call 1 is at the start of the run, calls 2-11 follow the ten tenths
+        calls.append(1)
+        if len(calls) == 11:
+            raise canary.BudgetExceeded()
+
+    monkeypatch.setattr(canary, "check_cap", check)
+    monkeypatch.setattr(canary, "LOOP_N", 10_000)
+    assert canary.run({"host": "test", "state_dir": str(tmp_path)}, dry_run=True) == 0
+    out = capsys.readouterr().out
+    assert 'canary_loop_runs{host="test"} 1 ' in out
+    assert 'canary_budget_exceeded{host="test"} 1 ' in out
+    assert "canary_loop_partial" not in out
