@@ -50,12 +50,20 @@ def test_steal_metrics_skips_first_and_stale_samples():
     assert canary.steal_metrics(stat_lines(0.0, [z]), stat_lines(3600.0, [z]), cpu=0) == {}
 
 
-def test_parse_ping():
-    out = ("--- 10.100.0.2 ping statistics ---\n"
-           "5 packets transmitted, 4 received, 20% packet loss, time 803ms\n"
-           "rtt min/avg/max/mdev = 0.950/1.234/3.500/0.400 ms\n")
-    assert canary.parse_ping(out) == (1.234, 3.5, 0.2)
-    avg, mx, loss = canary.parse_ping("5 packets transmitted, 0 received, 100% packet loss\n")
+def test_echo_request_checksum_and_reply_parsing():
+    pkt = canary.echo_request(0x1234, 3)
+    assert canary.icmp_checksum(pkt) == 0  # a valid packet sums to zero
+    assert pkt[:2] == b"\x08\x00"
+    reply = b"\x00\x00" + pkt[2:]  # type 0 = echo reply
+    ip = bytes([0x45]) + bytes(19)  # 20-byte IPv4 header
+    assert canary.parse_echo_reply(ip + reply, 0x1234) == 3
+    assert canary.parse_echo_reply(ip + reply, 0x9999) is None  # someone else's ping
+    assert canary.parse_echo_reply(ip + pkt, 0x1234) is None  # a request, not a reply
+
+
+def test_ping_stats():
+    assert canary.ping_stats([1.0, 3.0], 4) == (2.0, 3.0, 0.5)
+    avg, mx, loss = canary.ping_stats([], 5)
     assert avg != avg and loss == 1.0
 
 

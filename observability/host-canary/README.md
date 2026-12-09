@@ -5,10 +5,10 @@ how fast the VM is right now, from inside the guest, without loading it. The aim
 hidden-steal episode (see [`../../docs/contabo-hidden-steal-2026-12-08.md`](../../docs/contabo-hidden-steal-2026-12-08.md))
 with its start, end and size.
 
-A run uses one vCPU (`CPUAffinity=12`) for about 1.1 s, of which roughly 0.27-0.38 s is CPU time on a healthy host.
-Each run is capped so it stays under 600 ms of CPU (1% of one core per minute) even in a slow episode, interpreter start-up and the ping child processes included.
-During an episode every CPU-bound step costs 2-17x more CPU time. The canary therefore runs the fixed loop again only while the soft budget (`CPU_BUDGET_MS` = 420 ms) still covers another run, and shortens the busy loop (150 ms at most) to the budget that is left.
-Past the hard cap (`CPU_HARD_CAP_MS` = 520 ms) the run stops at the next check point and pushes what it has. The check points are each tenth of a loop run and each round trip, and the measured overshoot is at most about 20 ms. A run cut short in its only loop run reports that run scaled to the full work (`canary_loop_partial`).
+A run uses one vCPU (`CPUAffinity=12`) for about 1.1 s, of which roughly 0.22-0.30 s is CPU time on a healthy host.
+Each run is capped so it stays under 600 ms of CPU (1% of one core per minute) even in a slow episode, interpreter start-up included. There are no child processes: ICMP is sent from the canary itself over a raw socket. The `ping` children it used before cost 8-70 ms of CPU per run, and the cap could not see that CPU.
+During an episode every CPU-bound step costs 2-17x more CPU time. The canary therefore runs the fixed loop again only while the soft budget (`CPU_BUDGET_MS` = 330 ms) still covers another run, and shortens the busy loop (100 ms at most, 150 ms before 2026-12-09 18:30Z) to the budget that is left.
+Past the hard cap (`CPU_HARD_CAP_MS` = 400 ms) the run stops at the next check point and pushes what it has. The check points are each tenth of a loop run, each round trip and each ICMP wait. Interpreter start-up before the first check cannot be capped, so the hard cap leaves room for it. A run cut short in its only loop run reports that run scaled to the full work (`canary_loop_partial`).
 The cap is checked against `getrusage`, not with an `ITIMER_PROF` signal: in these guests the kernel's process CPU timer lagged `getrusage` by up to 4x during an episode.
 `canary_loop_runs`, `canary_gap_seconds`, `canary_budget_limited` and `canary_budget_exceeded` record when that happened.
 It uses the Python standard library only. There is no `CPUQuota`, because throttling would show up as fake scheduling gaps.
@@ -16,11 +16,11 @@ It uses the Python standard library only. There is no `CPUQuota`, because thrott
 | Metric (label `host`) | What |
 | --- | --- |
 | `canary_loop_wall_ms{stat=min\|max}`, `canary_loop_cpu_ms{stat=min\|max}`, `canary_loop_runs` | Wall and thread CPU time of a fixed Python loop (200k iterations, 3 runs, fewer when the CPU budget is short). If both grow together, the vCPU itself got slower. If only wall time grows, the guest preempted the thread. |
-| `canary_gap_max_ms`, `canary_gap_count{over=1ms\|5ms\|20ms}`, `canary_gap_run_delay_ms`, `canary_gap_seconds` | Largest clock step in a busy loop of up to 150 ms ([`gap_probe.py`](../hidden-steal/gap_probe.py)), including steps under 1 ms (before 2026-12-09 17:33Z it reported 0 when no gap exceeded 1 ms). Gaps over 1/5/20 ms are counted. A gap with no run_delay means the time was taken below the guest. |
+| `canary_gap_max_ms`, `canary_gap_count{over=1ms\|5ms\|20ms}`, `canary_gap_run_delay_ms`, `canary_gap_seconds` | Largest clock step in a busy loop of up to 100 ms ([`gap_probe.py`](../hidden-steal/gap_probe.py)), including steps under 1 ms (before 2026-12-09 17:33Z it reported 0 when no gap exceeded 1 ms). Gaps over 1/5/20 ms are counted. A gap with no run_delay means the time was taken below the guest. |
 | `canary_missing_jiffies_ratio{cpu=all\|pinned}`, `canary_guest_busy_ratio{cpu=all\|pinned}` | Over the last minute: the share of expected jiffies missing from `/proc/stat` (hidden steal, from [`analyze.py`](../hidden-steal/analyze.py)), and the guest's own non-idle share (in-guest load). |
 | `canary_redis_ping_ms{stat=p50\|max}` | 20 Redis PINGs to `website-redis` over the container's own 127.0.0.1 (contabo-a only) |
 | `canary_select1_ms{stat=p50\|max}` | 20 `SELECT 1` round trips over the Postgres container's own 127.0.0.1: pg-website on A, pg-shared on B. The session is read-only. pg_hba already trusts 127.0.0.1, so no password is stored. PgBouncer is not used. |
-| `canary_ping_ms{target=peer\|third,stat=avg\|max}`, `canary_ping_loss_ratio` | 5 ICMP pings to the other host over WireGuard, and to the Hetzner host 135.181.114.209 |
+| `canary_ping_ms{target=peer\|third,stat=avg\|max}`, `canary_ping_loss_ratio` | 5 ICMP echoes 0.2 s apart (1 s timeout) to the other host over WireGuard, and to the Hetzner host 135.181.114.209, sent in-process over a raw socket |
 | `canary_probe_error{probe}`, `canary_self_cpu_ms`, `canary_run_seconds`, `canary_budget_limited`, `canary_budget_exceeded`, `canary_loop_partial` | Probe health, the canary's own CPU time (process and children) and wall time, and whether the budget or the hard cap shortened this run |
 
 Redis and Postgres are reached by entering the container's network namespace (`setns`) and connecting to 127.0.0.1.

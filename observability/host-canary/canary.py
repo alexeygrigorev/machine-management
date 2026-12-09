@@ -5,12 +5,12 @@ Run by host-canary.timer (pinned to one vCPU). Stdlib only. Each run records:
   * hidden steal over the last minute: jiffies missing from /proc/stat
     (observability/hidden-steal/analyze.py), and the guest's own busy share;
   * wall and thread CPU time of a fixed Python loop (up to 3 runs);
-  * the largest gap in a short (<= 150 ms) busy loop, with the thread's
+  * the largest gap in a short (<= 100 ms) busy loop, with the thread's
     run_delay (observability/hidden-steal/gap_probe.py);
   * PING round trips to a Redis container over the container's own loopback;
   * SELECT 1 round trips to a Postgres container over its own loopback
     (127.0.0.1 trust in pg_hba, so no password; read-only session);
-  * ICMP to the other host and to a third host.
+  * ICMP echo to the other host and to a third host (raw socket, in-process).
 The run stays within CPU_BUDGET_MS of CPU (interpreter start-up included): the
 loop repeats and the busy-loop length shrink when an episode makes CPU dearer.
 Results are pushed to VictoriaMetrics (/api/v1/import/prometheus) with a
@@ -22,10 +22,10 @@ import json
 import os
 import re
 import resource
+import select
 import socket
 import statistics
 import struct
-import subprocess
 import sys
 import time
 
@@ -39,19 +39,19 @@ import gap_probe  # noqa: E402
 
 LOOP_N = 200_000      # fixed work per loop run (~13 ms on an idle Contabo vCPU)
 LOOP_RUNS = 3
-GAP_SECONDS = 0.15
+GAP_SECONDS = 0.10
 RTT_COUNT = 20        # Redis PINGs / SELECT 1s per run
 # Hard cap on the canary's own CPU per run, interpreter start-up included.
 # 1% of one core is 600 ms per minute; during a slow episode every CPU-bound
 # step costs 2-5x more CPU time, so the loop repeats and the busy-loop length
 # shrink to fit what is left of this budget instead of growing with the episode.
-CPU_BUDGET_MS = 420.0
+CPU_BUDGET_MS = 330.0
 # Backstop: past this much CPU (process and reaped children) the run stops at
 # the next check point (every tenth of a loop run, every round trip) and pushes
 # what it has measured so far. A cooperative check, not an ITIMER_PROF signal:
 # in these guests the kernel's process CPU timer lags getrusage by up to 4x
 # during an episode, so the signal fired far too late.
-CPU_HARD_CAP_MS = 520.0
+CPU_HARD_CAP_MS = 400.0
 GAP_MIN_SECONDS = 0.02
 LOOP_CHUNKS = 10
 
@@ -288,22 +288,86 @@ def pg_select1_rtts(s, count=RTT_COUNT):
 
 
 # ------------------------------------------------------------------- ping
-PING_RTT = re.compile(r"= ([\d.]+)/([\d.]+)/([\d.]+)/")
-PING_LOSS = re.compile(r"([\d.]+)% packet loss")
+PING_COUNT, PING_INTERVAL, PING_TIMEOUT = 5, 0.2, 1.0
 
 
-def parse_ping(text):
-    """(avg_ms, max_ms, loss_ratio) from `ping -q` output."""
-    loss = PING_LOSS.search(text)
-    rtt = PING_RTT.search(text)
-    return (float(rtt.group(2)) if rtt else float("nan"),
-            float(rtt.group(3)) if rtt else float("nan"),
-            float(loss.group(1)) / 100 if loss else 1.0)
+def icmp_checksum(data):
+    if len(data) % 2:
+        data += b"\0"
+    total = sum(struct.unpack("!%dH" % (len(data) // 2), data))
+    total = (total >> 16) + (total & 0xFFFF)
+    total += total >> 16
+    return ~total & 0xFFFF
 
 
-def start_ping(ip):
-    return subprocess.Popen(["ping", "-n", "-q", "-c", "5", "-i", "0.2", "-W", "1", ip],
-                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+def echo_request(ident, seq):
+    payload = b"host-canary\0"
+    head = struct.pack("!BBHHH", 8, 0, 0, ident, seq)
+    return struct.pack("!BBHHH", 8, 0, icmp_checksum(head + payload), ident, seq) + payload
+
+
+def parse_echo_reply(packet, ident):
+    """seq of an ICMP echo reply with our identifier in a raw IPv4 packet, else None."""
+    if len(packet) < 20:
+        return None
+    ihl = (packet[0] & 0x0F) * 4
+    icmp = packet[ihl:ihl + 8]
+    if len(icmp) < 8:
+        return None
+    typ, _code, _cs, rid, seq = struct.unpack("!BBHHH", icmp)
+    return seq if typ == 0 and rid == ident else None
+
+
+def ping_stats(rtts, sent):
+    """(avg_ms, max_ms, loss_ratio)."""
+    if not rtts:
+        return float("nan"), float("nan"), 1.0
+    return sum(rtts) / len(rtts), max(rtts), 1 - len(rtts) / sent
+
+
+def icmp_ping(targets, count=PING_COUNT, interval=PING_INTERVAL, timeout=PING_TIMEOUT):
+    """{name: (avg_ms, max_ms, loss)} for `count` echo requests to each target, in
+    this process (raw socket, root), so no ping child processes whose CPU the cap
+    cannot see. Calls check_cap() while waiting."""
+    ident = os.getpid() & 0xFFFF
+    sock = socket.socket(socket.AF_INET, socket.SOCK_RAW, socket.IPPROTO_ICMP)
+    try:
+        sock.setblocking(False)
+        by_ip = {ip: name for name, ip in targets.items()}
+        sent = {name: {} for name in targets}
+        rtts = {name: [] for name in targets}
+        start = time.perf_counter()
+        deadline = start + interval * (count - 1) + timeout
+        i = 0
+        while True:
+            now = time.perf_counter()
+            if i < count and now >= start + i * interval:
+                for name, ip in targets.items():
+                    sent[name][i] = time.perf_counter()
+                    try:
+                        sock.sendto(echo_request(ident, i), (ip, 0))
+                    except OSError:
+                        pass
+                i += 1
+            done = i == count and all(len(rtts[n]) == count for n in targets)
+            if now >= deadline or done:
+                break
+            nxt = min(start + i * interval if i < count else deadline, deadline)
+            r, _, _ = select.select([sock], [], [], max(0.0, nxt - time.perf_counter()))
+            while r:
+                try:
+                    packet, addr = sock.recvfrom(2048)
+                except BlockingIOError:
+                    break
+                t = time.perf_counter()
+                name = by_ip.get(addr[0])
+                seq = parse_echo_reply(packet, ident)
+                if name is not None and seq in sent[name]:
+                    rtts[name].append((t - sent[name].pop(seq)) * 1000)
+            check_cap()
+    finally:
+        sock.close()
+    return {name: ping_stats(rtts[name], count) for name in targets}
 
 
 # ------------------------------------------------------------------ output
@@ -363,17 +427,10 @@ def run(cfg, dry_run=False):
 
     budget = float(cfg.get("cpu_budget_ms", CPU_BUDGET_MS))
     room = lambda: budget - self_cpu_ms()  # noqa: E731
-    pings, loop, progress, part, gap_dur, aborted = {}, [], {}, None, 0.0, False
+    loop, progress, part, gap_dur, aborted = [], {}, None, 0.0, False
     _cap_ms[0] = float(cfg.get("cpu_hard_cap_ms", CPU_HARD_CAP_MS))
     try:
         check_cap()
-        # 2. ICMP to the other host and a third host, in the background while the
-        #    round-trip probes run; collected before the CPU loops so the ping
-        #    processes cannot add scheduling gaps there.
-        for target in ("peer", "third"):
-            if cfg.get(target):
-                pings[target] = start_ping(cfg[target])
-
         # 3. Redis PING over the container's loopback
         if cfg.get("redis_container"):
             try:
@@ -397,22 +454,23 @@ def run(cfg, dry_run=False):
             except Exception as e:  # noqa: BLE001
                 errors["pg"] = str(e)[:200]
 
-        for target, p in list(pings.items()):
+        # 4b. ICMP to the other host and a third host
+        targets = {t: cfg[t] for t in ("peer", "third") if cfg.get(t)}
+        if targets:
             try:
-                out, _ = p.communicate(timeout=10)
-            except subprocess.TimeoutExpired:
-                p.kill()
-                out, _ = p.communicate()
-            del pings[target]
-            avg, mx, loss = parse_ping(out or "")
-            add("canary_ping_ms", avg, target=target, stat="avg")
-            add("canary_ping_ms", mx, target=target, stat="max")
-            add("canary_ping_loss_ratio", loss, target=target)
+                res = icmp_ping(targets)
+            except OSError as e:
+                errors["ping"] = str(e)[:200]
+                res = {}
+            for target, (avg, mx, loss) in res.items():
+                add("canary_ping_ms", avg, target=target, stat="avg")
+                add("canary_ping_ms", mx, target=target, stat="max")
+                add("canary_ping_loss_ratio", loss, target=target)
 
         # 5. fixed CPU loop (fewer repeats if the budget is short)
         measure_loop(room_ms=room, res=loop, progress=progress)
 
-        # 6. busy-loop scheduling gaps, as long as both budgets allow (<= 150 ms;
+        # 6. busy-loop scheduling gaps, as long as both budgets allow (<= 100 ms;
         #    a spin costs at most its wall time)
         check_cap()
         gap_dur = gap_seconds(min(room(), _cap_ms[0] - self_cpu_ms()))
@@ -429,9 +487,6 @@ def run(cfg, dry_run=False):
             part = partial_loop(progress)  # exact if the cap tripped after the last tenth
     finally:
         _cap_ms[0] = None
-        for p in pings.values():
-            p.kill()
-            p.wait()
 
     if part:  # the only loop run was cut short: report it scaled to the full work
         loop = [part]
