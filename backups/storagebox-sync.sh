@@ -179,22 +179,29 @@ stage_dir() { local d="$STAGING_ROOT/$1"; mkdir -p "$d"; printf '%s' "$d"; }
 # contabo-b holds pg-shared + pg-relay; contabo-a holds pg-umami. Filenames
 # carry the stack suffix so both origins share one staging dir safely.
 DUMPS_STAGE="$(stage_dir dumps)"
+# Per-origin counts (the staging dir is shared, so a plain file count would
+# report the cumulative total on the second line).
+count_staged() { find "${DUMPS_STAGE%/}/" -type f -regextype posix-extended -regex "$1" | wc -l; }
 if rsync -a --timeout=900 --include='*.dump.gz' --exclude='*' \
     "${DUMP_B_HOST}:/var/backups/coolify-postgres/" "$DUMPS_STAGE/"; then
-  log "rsync ok dumps (${DUMP_B_HOST}: $(find "${DUMPS_STAGE%/}/" -type f | wc -l) staged)"
+  log "rsync ok dumps (${DUMP_B_HOST}: $(count_staged '.*-pg-(shared|relay)-[^/]*') staged)"
 else
   err "rsync failed for dumps (${DUMP_B_HOST})"
 fi
 if rsync -a --timeout=900 --include='*.dump.gz' --exclude='*' \
     "${DUMP_A_HOST}:/var/backups/coolify-postgres/" "$DUMPS_STAGE/"; then
-  log "rsync ok dumps (${DUMP_A_HOST}: $(find "${DUMPS_STAGE%/}/" -type f | wc -l) staged)"
+  log "rsync ok dumps (${DUMP_A_HOST}: $(count_staged '.*-pg-umami-[^/]*') staged)"
 else
   # pg-umami starts 2026-12-11: the contabo-a dir may not exist yet on the
-  # very first runs. Warn (not err) only while it is missing/empty.
-  if ssh -o BatchMode=yes "$DUMP_A_HOST" 'test -d /var/backups/coolify-postgres' 2>/dev/null; then
-    err "rsync failed for dumps (${DUMP_A_HOST})"
-  else
+  # very first runs. Only a confirmed-missing dir (remote `test -d` exit 1)
+  # is a WARN; an unreachable host (ssh exit 255) or any other failure is an
+  # ERROR, otherwise a contabo-a outage would silently stop umami backups.
+  rc=0
+  ssh -o BatchMode=yes "$DUMP_A_HOST" 'test -d /var/backups/coolify-postgres' 2>/dev/null || rc=$?
+  if [[ "$rc" -eq 1 ]]; then
     log "WARN: no dump dir yet on ${DUMP_A_HOST} (umami job not installed?)"
+  else
+    err "rsync failed for dumps (${DUMP_A_HOST}; dir check rc=${rc})"
   fi
 fi
 map_flat "$DUMPS_STAGE" dump

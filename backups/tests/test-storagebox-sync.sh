@@ -3,7 +3,11 @@
 # - Flat rsync skips subdirectories (e.g. chmod 000 manual-* dirs) without Permission denied
 # - Symlinked staging directories (dumps, base) are mapped into Storagebox tree
 # - Failing mirror run logs ERROR: one or more mirror steps failed and sends 1 alert to dev@dtcdev.click
-# - Passing mirror run writes .last-sync, logs ALL_DONE, and sends 0 alerts
+# - Passing mirror run pulls dumps from both origins (contabo-b pg-shared/relay,
+#   contabo-a pg-umami), maps them, writes .last-sync, logs ALL_DONE, 0 alerts
+# - contabo-a dump dir missing -> WARN only; contabo-a unreachable -> ERROR + alert
+# - Monthly umami archive copies the mirrored dump into coolify/postgres-archive/,
+#   is idempotent, and the real prune-storagebox.sh never expires it
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -59,6 +63,8 @@ chmod +x "$TMP/bin/datamailer"
 
 cat > "$TMP/bin/ssh" <<'EOF'
 #!/usr/bin/env bash
+# Remote `test -d` dump-dir probe: SSH_TEST_RC=1 -> dir missing, 255 -> unreachable.
+if [[ "$*" == *"test -d"* ]]; then exit "${SSH_TEST_RC:-0}"; fi
 exit 0
 EOF
 chmod +x "$TMP/bin/ssh"
@@ -70,10 +76,17 @@ if [[ "${FAIL_RSYNC:-0}" == "1" && "$*" == *"/var/backups/coolify-postgres/"* ]]
   echo "rsync: simulated failure" >&2
   exit 23
 fi
-# Populate staged dump on dumps call to test symlinked staging traversal
-if [[ "$*" == *"/var/backups/coolify-postgres/"* ]]; then
-  dest="${*: -1}"
+if [[ "${FAIL_RSYNC_A:-0}" == "1" && "$*" == *"contabo-a:/var/backups/coolify-postgres/"* ]]; then
+  echo "rsync: simulated contabo-a failure" >&2
+  exit 23
+fi
+# Populate staged dumps per origin to test symlinked staging traversal:
+# contabo-b -> pg-shared, contabo-a -> pg-umami (real gzip: the archive gzip -t's it).
+dest="${*: -1}"
+if [[ "$*" == *"contabo-b:/var/backups/coolify-postgres/"* ]]; then
   printf 'hello-dump' > "${dest%/}/website-pg-shared-20261208T0230+0100.dump.gz"
+elif [[ "$*" == *"contabo-a:/var/backups/coolify-postgres/"* ]]; then
+  printf 'umami-dump' | gzip -c > "${dest%/}/umami-pg-umami-20261211T0230+0100.dump.gz"
 fi
 exit 0
 EOF
@@ -104,8 +117,10 @@ export PRUNE_STORAGEBOX_BIN="$TMP/prune.sh"
 : > "$MAILBOX"
 if bash "$SYNC" >"$TMP/t3.out" 2>&1; then
   if grep -q "ALL_DONE contabo-direct mirror + edge-tls + prune" "$TMP/t3.out" \
-    && grep -q "rsync ok dumps (1 staged)" "$TMP/t3.out" \
+    && grep -q "rsync ok dumps (contabo-b: 1 staged)" "$TMP/t3.out" \
+    && grep -q "rsync ok dumps (contabo-a: 1 staged)" "$TMP/t3.out" \
     && [[ -f "$TMP/sb/s3/coolify/postgres/pg-shared/website/2026/12/08/website-pg-shared-20261208T0230+0100.dump.gz" ]] \
+    && [[ -f "$TMP/sb/s3/coolify/postgres/pg-umami/umami/2026/12/11/umami-pg-umami-20261211T0230+0100.dump.gz" ]] \
     && [[ -f "$TMP/sb/s3/.last-sync" ]] \
     && [[ ! -s "$MAILBOX" ]]; then
     pass "T3 passing run maps symlinked staging and sends 0 alerts"
@@ -130,6 +145,50 @@ else
   else
     fail "T4 alert assertions failed (mail_count=$mail_count)"; cat "$TMP/t4.out"; cat "$MAILBOX"
   fi
+fi
+
+# T5: contabo-a dump dir not there yet -> WARN only, run still succeeds, 0 alerts
+: > "$MAILBOX"
+if FAIL_RSYNC_A=1 SSH_TEST_RC=1 bash "$SYNC" >"$TMP/t5.out" 2>&1 \
+  && grep -q "WARN: no dump dir yet on contabo-a" "$TMP/t5.out" \
+  && grep -q "ALL_DONE" "$TMP/t5.out" && [[ ! -s "$MAILBOX" ]]; then
+  pass "T5 missing contabo-a dump dir is a WARN, not a failure"
+else
+  fail "T5 missing contabo-a dump dir"; cat "$TMP/t5.out"; cat "$MAILBOX"
+fi
+
+# T6: contabo-a unreachable (ssh 255) must NOT be downgraded to the WARN
+: > "$MAILBOX"
+if FAIL_RSYNC_A=1 SSH_TEST_RC=255 bash "$SYNC" >"$TMP/t6.out" 2>&1; then
+  fail "T6 expected non-zero exit when contabo-a is unreachable"; cat "$TMP/t6.out"
+elif grep -q "rsync failed for dumps (contabo-a; dir check rc=255)" "$TMP/t6.out" \
+  && ! grep -q "WARN: no dump dir yet" "$TMP/t6.out" \
+  && [[ "$(grep -c -- "---MAIL-END---" "$MAILBOX" || true)" -eq 1 ]]; then
+  pass "T6 unreachable contabo-a fails the run and sends 1 alert"
+else
+  fail "T6 unreachable contabo-a assertions failed"; cat "$TMP/t6.out"; cat "$MAILBOX"
+fi
+
+# T7: monthly umami archive from the T3 mirror tree + real prune keeps it forever
+ARCHIVE="$REPO/backups/umami-monthly-archive.sh"
+ARCH_FILE="$TMP/sb/s3/coolify/postgres-archive/pg-umami/umami/2026/12/umami-pg-umami-20261211T0230+0100.dump.gz"
+DAILY_FILE="$TMP/sb/s3/coolify/postgres/pg-umami/umami/2026/12/11/umami-pg-umami-20261211T0230+0100.dump.gz"
+: > "$MAILBOX"
+if MONTH=2026/12 S3_WRITER_ENV="$TMP/no-such.env" bash "$ARCHIVE" >"$TMP/t7a.out" 2>&1 \
+  && grep -q "ALL_DONE month=2026/12" "$TMP/t7a.out" \
+  && grep -q "WARN: no S3 writer env" "$TMP/t7a.out" \
+  && cmp -s "$DAILY_FILE" "$ARCH_FILE" \
+  && MONTH=2026/12 S3_WRITER_ENV="$TMP/no-such.env" bash "$ARCHIVE" >"$TMP/t7b.out" 2>&1 \
+  && grep -q "EXISTS month=2026/12" "$TMP/t7b.out"; then
+  touch -d '400 days ago' "$ARCH_FILE" "$DAILY_FILE"
+  if STORAGEBOX_ROOT="$TMP/sb" bash "$REPO/backups/prune-storagebox.sh" --apply --keep-days 30 >"$TMP/t7c.out" 2>&1 \
+    && [[ -f "$ARCH_FILE" && ! -e "$DAILY_FILE" ]] && [[ ! -s "$MAILBOX" ]]; then
+    pass "T7 monthly archive written once, idempotent, never pruned"
+  else
+    fail "T7 prune touched the archive or kept the expired daily dump"; cat "$TMP/t7c.out"
+  fi
+else
+  fail "T7 monthly archive run failed"; cat "$TMP/t7a.out" "$TMP/t7b.out" 2>/dev/null
 fi
 
 echo "=== $PASS passed, $FAILN failed ==="
