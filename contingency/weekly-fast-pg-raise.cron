@@ -1,6 +1,7 @@
-# Weekly Contabo → Hetzner fast PG raise drill (t1119u).
-# Sundays 04:30 Europe/Berlin — after nightly Contabo dumps (02:30) and
-# offset from weekly basebackup (Sun 03:00). Runs on Hetzner operator box.
+# Weekly STORED-backup restore drill (t1119u, stored-artifact mode since 2026-12-11).
+# Sundays 05:30 Europe/Berlin — after the 04:30 Storagebox mirror, so the
+# drill restores this morning's mirrored dumps (nightly Contabo dumps 02:30
+# + 04:30 mirror). Runs on Hetzner operator box.
 #
 # Locking: this cron unit does NOT use flock. The script itself is the
 # single lock owner ($LOCK). Wrapping it in an outer `flock -n` on the same
@@ -17,4 +18,4 @@
 SHELL=/bin/bash
 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 CRON_TZ=Europe/Berlin
-30 4 * * 0 alexey mkdir -p /home/alexey/.local/state/dr-fast-pg-raise && /usr/local/lib/dr-fast-pg-raise/contingency/weekly-fast-pg-raise.sh >> /home/alexey/.local/state/dr-fast-pg-raise/weekly.log 2>&1
+30 5 * * 0 alexey mkdir -p /home/alexey/.local/state/dr-fast-pg-raise && /usr/local/lib/dr-fast-pg-raise/contingency/weekly-fast-pg-raise.sh >> /home/alexey/.local/state/dr-fast-pg-raise/weekly.log 2>&1

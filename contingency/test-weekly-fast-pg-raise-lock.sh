@@ -39,30 +39,39 @@ if [[ "$*" == *"docker ps"* ]]; then
   printf 'fake-pg-shared\nfake-pg-relay\n'
   exit 0
 fi
-exit 0
-EOF
-cat >"$SHIM/scp" <<'EOF'
-#!/usr/bin/env bash
-# Fake scp: materialise the 4 dumps the script expects in $RAW.
-# src looks like host:/home/alexey/tmp/weekly-fast-pg-raise-dumps/<STAMP>/*.dump
-dest="${@: -1}"
-src=""
-for a in "$@"; do [[ "$a" == *:* ]] && src="$a"; done
-remote="${src#*:}"
-stamp="$(basename "$(dirname "$remote")")"
-for f in "cmp-pg-shared-${stamp}.dump" "aisl-pg-shared-${stamp}.dump" \
-         "website-pg-shared-${stamp}.dump" "relay-pg-relay-${stamp}.dump"; do
-  printf 'fake-dump %s\n' "$f" >"$dest/$f"
-done
+# live read-only counts are "unavailable" in the fixture (empty output, rc 0):
+# the drill warns but still passes — tested explicitly below.
 exit 0
 EOF
 cat >"$SHIM/docker" <<'EOF'
 #!/usr/bin/env bash
-# Fake docker: pull/teardown succeed; `ps` reports nothing (sizes skipped).
-[[ "${1:-}" == "ps" ]] && exit 1
+# Fake docker: pull/teardown succeed; `ps` reports nothing (sizes skipped);
+# `exec ... psql` returns plausible census values so the full post-restore
+# sanity path runs; anything else succeeds silently.
+if [[ "${1:-}" == "pull" ]]; then exit 0; fi
+if [[ "${1:-}" == "ps" ]]; then exit 1; fi
+if [[ "${1:-}" == "exec" ]]; then
+  if [[ "$*" == *"pg_tables"* ]]; then echo 5; exit 0; fi
+  if [[ "$*" == *"pg_database_size"* ]]; then echo 12345; exit 0; fi
+  if [[ "$*" == *"count("* ]]; then echo 42; exit 0; fi
+  exit 0
+fi
 exit 0
 EOF
-chmod +x "$SHIM"/ssh "$SHIM"/scp "$SHIM"/docker
+chmod +x "$SHIM"/ssh "$SHIM"/docker
+
+# --- fake Storagebox mirror: one fresh dump per DB (real gzip) ---
+MIRROR="$T/mirror"
+STAMP_FIX="$(TZ=Europe/Berlin date '+%Y%m%dT%H%M%z')"
+stage_dump() { # $1 = stack, $2 = db
+  local d="$MIRROR/$1/$2"
+  mkdir -p "$d"
+  printf 'fake-dump %s %s\n' "$1" "$2" | gzip -c >"$d/$2-$1-${STAMP_FIX}.dump.gz"
+}
+stage_dump pg-shared cmp; stage_dump pg-shared aisl
+stage_dump pg-shared website; stage_dump pg-shared biz_metrics
+stage_dump pg-relay relay; stage_dump pg-relay relay_dev
+stage_dump pg-umami umami
 
 RAISE_STUB="$T/raise-stub.sh"
 cat >"$RAISE_STUB" <<'EOF'
@@ -107,6 +116,11 @@ if [[ "$RUN" == *"weekly-fast-pg-raise.sh"* ]]; then
 else
   bad "cannot find script invocation in cron line: $CRON_LINE"
 fi
+if [[ "$CRON_LINE" == *"30 5 * * 0"* ]]; then
+  ok "cron runs Sundays 05:30 (after the 04:30 Storagebox mirror)"
+else
+  bad "unexpected cron schedule: $CRON_LINE"
+fi
 # The cron line points at the stable installed copy (install-weekly-fast-pg-raise.sh,
 # 68147e6c); for the test we run the identical command with the script path
 # swapped to this checkout.
@@ -135,7 +149,7 @@ run_cron_cmd() { # $1 = output file; rest of RUN via bash -c
   local runtime_cmd
   runtime_cmd="$(printf '%s' "$RUN_UNDER_TEST" | sed "s|/home/alexey/.local/state/dr-fast-pg-raise|$FAKEHOME/.local/state/dr-fast-pg-raise|g")"
   env -i PATH="$SHIM:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
-    HOME="$FAKEHOME" LOCK="$T/weekly.lock" STUB_DIR="$T" \
+    HOME="$FAKEHOME" LOCK="$T/weekly.lock" STUB_DIR="$T" MIRROR_ROOT="$MIRROR" \
     RAISE_SH="$RAISE_STUB" PUSH_SH="$PUSH_STUB" \
     bash -c "$runtime_cmd" >"$out" 2>&1
 }
@@ -151,6 +165,11 @@ set -e
 grep -q 'RESULT=pass' "$T/push-stub-ran" 2>/dev/null && ok "metrics push called with RESULT=pass" || bad "push stub missing/not pass"
 grep -q 'done result=pass' "$T/run1.log" && ok "log ends with done result=pass" || bad "no success line in run log"
 grep -q 'SKIP' "$T/run1.log" && bad "uncontended run logged SKIP" || ok "no SKIP in successful run"
+for _db in cmp aisl website biz_metrics relay relay_dev umami; do
+  grep -q "DB ${_db}:" "$T/run1.log" && ok "drill reported on ${_db}" || bad "no drill line for ${_db}"
+done
+[[ -f "$FAKEHOME/tmp/pg-fast-raise-weekly/drill-report.txt" ]] && ok "drill report written" || bad "drill report missing"
+grep -q 'live=unavailable' "$T/run1.log" && ok "unavailable live counts degrade to warnings, not failure" || bad "expected unavailable-live-count warnings"
 
 # --- test 2: genuinely concurrent second run is skipped ---
 rm -f "$T/raise-stub-ran" "$T/push-stub-ran"

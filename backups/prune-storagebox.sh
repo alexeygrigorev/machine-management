@@ -47,6 +47,9 @@ prune_one() {
   local g
   for g in "$@"; do args+=(-o -name "$g"); done
   # strip leading -o: ("("${args[@]:1}")")
+  # The indefinite monthly archive (coolify/postgres-archive/, see
+  # umami-monthly-archive.sh) is NEVER pruned: exclude it everywhere so a
+  # future area rename cannot silently expire it.
   while IFS= read -r -d '' f; do
     TOTAL=$((TOTAL + 1))
     if [[ "$APPLY" == "1" ]]; then
@@ -55,7 +58,7 @@ prune_one() {
     else
       echo "WOULD-DELETE $f"
     fi
-  done < <(find "$dir" -type f \( "${args[@]:1}" \) -mtime "+$KEEP_DAYS" -print0 2>/dev/null)
+  done < <(find "$dir" \( -path '*/postgres-archive/*' -prune \) -o -type f \( "${args[@]:1}" \) -mtime "+$KEEP_DAYS" -print0 2>/dev/null)
 }
 
 for area in $AREAS; do
@@ -72,7 +75,8 @@ fi
 
 if [[ "$APPLY" == "1" ]]; then
   # Drop date dirs left empty by the prune (YYYY/MM/DD husks only).
-  find "$STORAGEBOX_ROOT" -mindepth 1 -type d -empty -delete 2>/dev/null || true
+  # Never touch the indefinite archive tree.
+  find "$STORAGEBOX_ROOT" \( -path '*/postgres-archive*' -prune \) -o -mindepth 1 -type d -empty -delete 2>/dev/null || true
   echo "PRUNE_APPLIED keep_days=$KEEP_DAYS deleted=$TOTAL"
 else
   echo "DRY_RUN keep_days=$KEEP_DAYS candidates=$TOTAL (re-run with --apply to delete)"

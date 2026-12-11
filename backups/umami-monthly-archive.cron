@@ -1,0 +1,15 @@
+# Monthly indefinite Umami archive (1st of month, Hetzner operator box).
+#
+# Takes the latest mirrored daily umami dump and keeps one copy per month
+# under coolify/postgres-archive/ (Storagebox + S3), a prefix that NO
+# retention rule touches (see backups/umami-monthly-archive.sh).
+#
+# Cadence: ONCE PER MONTH on the 1st at 05:00 Europe/Berlin — after the daily
+# 04:30 Storagebox mirror, so the 1st-of-month dump is already mirrored.
+#
+# Install (idempotent) with: sudo ./backups/install-storagebox-sync.sh
+# Log: ~/.local/state/storagebox-sync/umami-monthly-archive.log (cron user
+# alexey owns it, same as the daily sync log).
+
+TZ=Europe/Berlin
+0 5 1 * * alexey /usr/local/sbin/umami-monthly-archive.sh >> /home/alexey/.local/state/storagebox-sync/umami-monthly-archive.log 2>&1

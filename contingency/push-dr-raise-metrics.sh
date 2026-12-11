@@ -54,6 +54,28 @@ if [[ -n "${DB_SIZES_FILE:-}" && -f "${DB_SIZES_FILE}" ]]; then
   done < "$DB_SIZES_FILE"
 fi
 
+# Optional per-DB restore wall seconds (lines: <db> <seconds>), written by
+# fast-pg-raise.sh SEQUENTIAL mode ($LOGDIR/per-db-times.txt).
+if [[ -n "${DB_TIMES_FILE:-}" && -f "${DB_TIMES_FILE}" ]]; then
+  while read -r db secs _; do
+    [[ -z "${db:-}" || -z "${secs:-}" ]] && continue
+    [[ "$db" =~ ^[a-z0-9_]+$ ]] || continue
+    [[ "$secs" =~ ^[0-9]+$ ]] || continue
+    metrics+="dr_fast_pg_raise_db_restore_seconds{host=\"${HOST_LABEL}\",db=\"${db}\"} ${secs}"$'\n'
+  done < "$DB_TIMES_FILE"
+fi
+
+# Optional per-DB stored-backup age in seconds (lines: <db> <age_seconds>),
+# written by weekly-fast-pg-raise.sh from the mirrored dump filename STAMP.
+if [[ -n "${DB_AGES_FILE:-}" && -f "${DB_AGES_FILE}" ]]; then
+  while read -r db age _; do
+    [[ -z "${db:-}" || -z "${age:-}" ]] && continue
+    [[ "$db" =~ ^[a-z0-9_]+$ ]] || continue
+    [[ "$age" =~ ^[0-9]+$ ]] || continue
+    metrics+="dr_fast_pg_raise_backup_age_seconds{host=\"${HOST_LABEL}\",db=\"${db}\"} ${age}"$'\n'
+  done < "$DB_AGES_FILE"
+fi
+
 metrics+="dr_fast_pg_raise_last_run_unixtime{host=\"${HOST_LABEL}\",result=\"${RESULT}\"} ${NOW}"$'\n'
 
 code="$(printf '%s' "$metrics" | curl -sS -m 15 -o /dev/null -w "%{http_code}" \

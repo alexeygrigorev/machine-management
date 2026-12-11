@@ -1,16 +1,30 @@
 #!/usr/bin/env bash
-# Weekly Contabo → alt-host (Hetzner) fast PG raise drill.
+# Weekly STORED-backup restore drill (Hetzner operator box).
 #
-# Schedule: Sundays 04:30 Europe/Berlin (see weekly-fast-pg-raise.cron).
+# Sundays 05:30 Europe/Berlin (see weekly-fast-pg-raise.cron — after the
+# 04:30 Storagebox mirror, so this morning's dumps are already mirrored).
+#
 # Flow:
-#   1) Fresh pg_dump -Fc from live Contabo Coolify PG (pg-shared + pg-relay)
-#   2) SCP to Hetzner staging dir
-#   3) Timed contingency/fast-pg-raise.sh (local socket; no CF/DNS/RDS)
-#   4) Push VictoriaMetrics metrics via push-dr-raise-metrics.sh
-#   5) Tear down throwaway container/volume (default TEARDOWN=1)
+#   1) Locate the LATEST daily dump of every database in the Storagebox S3
+#      mirror (storagebox-backup-sync output; S3 leg is authoritative but
+#      never downloaded here). Fall back to S3 direct read ONLY when a DB
+#      has no mirror file and S3 is readable with existing access.
+#   2) Reject any backup older than MAX_BACKUP_AGE_H (default 26 h — the
+#      daily-dump RPO) — stale artifact, not a passing drill.
+#   3) Restore all dumps into a throwaway Postgres (local socket, no port),
+#      ONE DB AT A TIME, recording per-DB wall seconds + total RTO.
+#   4) Per-DB sanity: schema present (public tables > 0), pg_database_size,
+#      and count(*) of key tables compared BOTH with the previous drill
+#      (state file) AND with a live read-only count on Contabo (dumps/reads
+#      only — never restore into prod). Warn on >= DROP_WARN_PCT drop,
+#      FAIL + alert on >= DROP_ALERT_PCT.
+#   5) Push VictoriaMetrics metrics (RTO, per-DB seconds/sizes/ages, ok flag).
+#   6) Alert via the existing Relay path on restore failure, stale backup,
+#      or alert-level row-count drop (the 8-day dead-man stays as backstop).
+#   7) Tear down the throwaway container/volume (default TEARDOWN=1).
 #
-# Does NOT flip prod. Does NOT touch RDS. The weekly drill uses docker exec
-# for all queries, so it publishes no host port by default.
+# Does NOT flip prod. Does NOT touch RDS. Read-only towards production
+# databases (pg_dump artifacts + SELECT count(*) only).
 #
 # Locking: THIS script is the single lock owner ($LOCK, default
 # /tmp/weekly-fast-pg-raise.lock). Do not wrap it in an outer `flock`
@@ -20,33 +34,48 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 RAISE_SH="${RAISE_SH:-$REPO_ROOT/contingency/fast-pg-raise.sh}"
 PUSH_SH="${PUSH_SH:-$REPO_ROOT/contingency/push-dr-raise-metrics.sh}"
+_RELAY_LIB=""
+for _cand in "$REPO_ROOT/monitors/relay-alert-lib.sh" /usr/local/sbin/relay-alert-lib.sh; do
+  if [[ -r "$_cand" ]]; then _RELAY_LIB="$_cand"; break; fi
+done
+if [[ -n "$_RELAY_LIB" ]]; then
+  # shellcheck disable=SC1090
+  source "$_RELAY_LIB"
+fi
 
 STAMP="$(TZ=Europe/Berlin date '+%Y%m%dT%H%M%z')"
 STAGE="${STAGE:-$HOME/tmp/pg-fast-raise-weekly}"
-RAW="$STAGE/raw"
 DUMPS="$STAGE/dumps"
 LOGDIR="$STAGE/logs"
-mkdir -p "$RAW" "$DUMPS" "$LOGDIR" "$STAGE"
+mkdir -p "$DUMPS" "$LOGDIR" "$STAGE"
 
 CONTAINER="${CONTAINER:-pg-fast-raise-weekly}"
 PORT="${PORT:-}"
 JOBS="${JOBS:-4}"
-DBS="${DBS:-cmp aisl website relay}"
+DBS="${DBS:-cmp aisl website biz_metrics relay relay_dev umami}"
 TEARDOWN="${TEARDOWN:-1}"
+MIRROR_ROOT="${MIRROR_ROOT:-$HOME/storagebox/backups/s3/coolify/postgres}"
+S3_FALLBACK="${S3_FALLBACK:-1}"
+S3_BUCKET="${S3_BUCKET:-dtc-coolify-backups-387546586013}"
+S3_PREFIX="${S3_PREFIX:-coolify/postgres}"
+MAX_BACKUP_AGE_H="${MAX_BACKUP_AGE_H:-26}"
+DROP_WARN_PCT="${DROP_WARN_PCT:-20}"
+DROP_ALERT_PCT="${DROP_ALERT_PCT:-50}"
+ALERT_TO="${ALERT_TO:-dev@dtcdev.click}"
+STATE_DIR="${STATE_DIR:-$HOME/.local/state/dr-fast-pg-raise}"
 CONTABO_B="${CONTABO_B:-alexey@169.58.124.141}"
+CONTABO_A="${CONTABO_A:-alexey@169.58.119.163}"
 SSH_ID="${SSH_ID:-$HOME/.ssh/id_contabo}"
 PGUSER_SHARED="${PGUSER_SHARED:-pgadmin}"
 PGUSER_RELAY="${PGUSER_RELAY:-pgadmin}"
+PGUSER_UMAMI="${PGUSER_UMAMI:-}"   # empty = discover POSTGRES_USER from the container env (read-only inspect)
+UMAMI_CONTAINER="${UMAMI_CONTAINER:-}"   # empty = discover via coolify.resourceName=umami-analytics label
+UMAMI_RESOURCE="${UMAMI_RESOURCE:-umami-analytics}"
+COUNT_TIMEOUT="${COUNT_TIMEOUT:-280s}"
 
 log() { printf '[weekly-fast-pg-raise %s] %s\n' "$(TZ=Europe/Berlin date -Iseconds)" "$*"; }
 
 # Single lock owner: the script itself holds $LOCK for the whole run.
-# The cron unit (weekly-fast-pg-raise.cron) must NOT wrap this script in
-# another `flock` on the same file — that double-lock made every cron run
-# a silent no-op ("another weekly raise is running", exit 0) since 2026-10-22.
-# Contended (genuinely concurrent) run: SKIP line in the log + exit 75
-# (EX_TEMPFAIL), so a no-op never looks like a success (no metrics update,
-# no last_success.env touch, non-zero exit).
 LOCK="${LOCK:-/tmp/weekly-fast-pg-raise.lock}"
 exec 9>"$LOCK"
 if ! flock -n 9; then
@@ -54,17 +83,58 @@ if ! flock -n 9; then
   exit 75
 fi
 
-ssh_b() {
-  ssh -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new -i "$SSH_ID" "$CONTABO_B" "$@"
+stack_of() {
+  case "$1" in
+    cmp|aisl|website|biz_metrics) echo "pg-shared" ;;
+    relay|relay_dev) echo "pg-relay" ;;
+    umami) echo "pg-umami" ;;
+    *) echo "unknown" ;;
+  esac
+}
+host_of() {
+  case "$1" in
+    umami) echo "$CONTABO_A" ;;
+    *) echo "$CONTABO_B" ;;
+  esac
+}
+key_tables_of() {
+  local db="$1" var="KEY_TABLES_${db^^}"
+  if [[ -n "${!var:-}" ]]; then echo "${!var}"; return; fi
+  case "$db" in
+    cmp) echo "courses_answer courses_criteriaresponse" ;;
+    aisl) echo "email_app_emaillog analytics_useractivity" ;;
+    website) echo "courses_cmphistoryclaim courses_answer" ;;
+    biz_metrics) echo "metric_daily" ;;
+    relay) echo "email_events contacts" ;;
+    relay_dev) echo "email_events" ;;
+    umami) echo "website_event session" ;;
+    *) echo "" ;;
+  esac
+}
+
+ssh_host() { # $1 = user@host, rest = command (read-only queries only)
+  local dest="$1"; shift
+  ssh -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new -o BatchMode=yes \
+    -i "$SSH_ID" "$dest" "$@"
+}
+
+ALERTS=()
+alert() {
+  local subject="$1" body="$2"
+  ALERTS+=("$subject")
+  log "ALERT: $subject"
+  if declare -F relay_send_alert >/dev/null 2>&1; then
+    relay_send_alert "$ALERT_TO" "[weekly-fast-pg-raise] $subject" "$body" \
+      || log "WARN: Relay delivery failed for: $subject"
+  else
+    log "WARN: relay_send_alert unavailable — alert not sent: $subject"
+  fi
 }
 
 TEARDOWN_DONE=0
 teardown_resources() {
   [[ "$TEARDOWN_DONE" == "1" ]] && return 0
   TEARDOWN_DONE=1
-  if [[ -n "${REMOTE_DIR:-}" ]]; then
-    ssh_b "rm -rf '${REMOTE_DIR}'" || true
-  fi
   if [[ "$TEARDOWN" == "1" ]]; then
     log "teardown ${CONTAINER}"
     docker rm -f "$CONTAINER" >/dev/null 2>&1 || true
@@ -73,56 +143,145 @@ teardown_resources() {
 }
 trap teardown_resources EXIT
 
-log "start stamp=${STAMP} container=${CONTAINER} port=${PORT:-unpublished}"
+RESULT=fail
+RC=1
+RTO=0
+declare -A DB_AGE DB_SIZE DB_TABLES RESTORED_COUNT LIVE_COUNT
+REPORT="$STAGE/drill-report.txt"
+: >"$REPORT"
+report() { printf '%s\n' "$*" | tee -a "$REPORT"; }
 
-mapfile -t _pgc < <(ssh_b 'sudo -n docker ps --filter label=coolify.resourceName=pg-shared --format "{{.Names}}"; sudo -n docker ps --filter label=coolify.resourceName=pg-relay --format "{{.Names}}"')
-PG_SHARED_C="${_pgc[0]:-}"
-PG_RELAY_C="${_pgc[1]:-}"
-[[ -n "$PG_SHARED_C" ]] || { log "ERROR: pg-shared container not found"; exit 3; }
-[[ -n "$PG_RELAY_C" ]] || { log "ERROR: pg-relay container not found"; exit 3; }
-log "contabo-b pg-shared=${PG_SHARED_C} pg-relay=${PG_RELAY_C}"
+log "start stamp=${STAMP} container=${CONTAINER} port=${PORT:-unpublished} dbs=${DBS}"
 
-REMOTE_DIR="/home/alexey/tmp/weekly-fast-pg-raise-dumps/${STAMP}"
-ssh_b "mkdir -p '${REMOTE_DIR}'"
+# ---- 1-2) locate latest stored dumps, check freshness ----
+NOW="$(date +%s)"
+MAX_AGE_S=$((MAX_BACKUP_AGE_H * 3600))
+locate_ok=1
+for db in $DBS; do
+  stack="$(stack_of "$db")"
+  latest="$(find "$MIRROR_ROOT/$stack/$db" -type f -name "${db}-${stack}-*.dump.gz" 2>/dev/null | sort | tail -n 1 || true)"
+  if [[ -z "$latest" && "$S3_FALLBACK" == "1" ]] && command -v aws >/dev/null 2>&1; then
+    log "no mirror file for ${db}, trying S3 fallback (read-only)"
+    s3key="$(aws s3 ls "s3://${S3_BUCKET}/${S3_PREFIX}/${stack}/${db}/" --recursive 2>/dev/null \
+      | grep -E '\.dump\.gz$' | sort -k1,2 | tail -n 1 | awk '{print $4}' || true)"
+    if [[ -n "$s3key" ]]; then
+      latest="$STAGE/s3-fallback-$(basename "$s3key")"
+      aws s3 cp "s3://${S3_BUCKET}/${s3key}" "$latest" --only-show-errors 2>/dev/null || latest=""
+      [[ -n "$latest" ]] && log "S3 fallback ok: ${db} <- ${s3key}"
+    fi
+  fi
+  if [[ -z "$latest" ]]; then
+    report "DB ${db}: NO BACKUP FOUND (mirror + S3) -> FAIL"
+    alert "no backup for ${db}" "No stored dump found for ${db} in the Storagebox mirror (${MIRROR_ROOT}/${stack}/${db}/) or S3. Drill cannot pass."
+    locate_ok=0
+    continue
+  fi
+  gzip -t "$latest" 2>/dev/null || {
+    report "DB ${db}: CORRUPT gzip (${latest}) -> FAIL"
+    alert "corrupt backup for ${db}" "Stored dump fails gzip -t: ${latest}."
+    locate_ok=0
+    continue
+  }
+  base="$(basename "$latest")"
+  if [[ "$base" =~ -([0-9]{4})([0-9]{2})([0-9]{2})T([0-9]{2})([0-9]{2})([+-][0-9]{4})\.dump\.gz$ ]]; then
+    dump_epoch="$(date -d "${BASH_REMATCH[1]}-${BASH_REMATCH[2]}-${BASH_REMATCH[3]} ${BASH_REMATCH[4]}:${BASH_REMATCH[5]} ${BASH_REMATCH[6]}" +%s)"
+  else
+    dump_epoch="$(stat -c %Y "$latest")"
+  fi
+  age_s=$((NOW - dump_epoch))
+  age_h=$((age_s / 3600))
+  DB_AGE["$db"]="$age_s"
+  if (( age_s > MAX_AGE_S )); then
+    report "DB ${db}: STALE backup age=${age_h}h (>${MAX_BACKUP_AGE_H}h) file=${base} -> FAIL"
+    alert "stale backup for ${db}" "Latest stored dump is ${age_h}h old (limit ${MAX_BACKUP_AGE_H}h): ${base}."
+    locate_ok=0
+    continue
+  fi
+  report "DB ${db}: backup age=${age_h}h file=${base} size=$(stat -c%s "$latest")B"
+  gunzip -c "$latest" > "$DUMPS/$db.dump" || {
+    report "DB ${db}: gunzip failed -> FAIL"
+    locate_ok=0
+    continue
+  }
+done
 
-dump_one() {
-  local stack="$1" container="$2" pguser="$3" db="$4"
-  local remote="${REMOTE_DIR}/${db}-${stack}-${STAMP}.dump"
-  log "dump ${stack}/${db}"
-  ssh_b "sudo -n docker exec '${container}' pg_dump -U '${pguser}' -Fc -d '${db}' > '${remote}'"
-}
-dump_one pg-shared "$PG_SHARED_C" "$PGUSER_SHARED" cmp
-dump_one pg-shared "$PG_SHARED_C" "$PGUSER_SHARED" aisl
-dump_one pg-shared "$PG_SHARED_C" "$PGUSER_SHARED" website
-dump_one pg-relay  "$PG_RELAY_C"  "$PGUSER_RELAY"  relay
+: >"$STAGE/db-ages.txt"
+for db in $DBS; do
+  [[ -n "${DB_AGE[$db]:-}" ]] && echo "$db ${DB_AGE[$db]}" >>"$STAGE/db-ages.txt"
+done
 
-log "scp dumps from contabo-b"
-scp -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new -i "$SSH_ID" \
-  "${CONTABO_B}:${REMOTE_DIR}/"*.dump "$RAW/"
-cp -a "$RAW/cmp-pg-shared-${STAMP}.dump"     "$DUMPS/cmp.dump"
-cp -a "$RAW/aisl-pg-shared-${STAMP}.dump"    "$DUMPS/aisl.dump"
-cp -a "$RAW/website-pg-shared-${STAMP}.dump" "$DUMPS/website.dump"
-cp -a "$RAW/relay-pg-relay-${STAMP}.dump"    "$DUMPS/relay.dump"
-md5sum "$DUMPS"/*.dump | tee "$STAGE/dumps.md5" >/dev/null
-
-if [[ -d "$HOME/storagebox/backups" ]]; then
-  DAY="$(TZ=Europe/Berlin date '+%Y/%m/%d')"
-  for pair in "cmp:cmp-pg" "aisl:aisl-pg" "website:website-pg" "relay:relay-pg"; do
-    db="${pair%%:*}"; dir="${pair##*:}"
-    mkdir -p "$HOME/storagebox/backups/${dir}/${DAY}"
-    cp -a "$RAW/${db}"*-"${STAMP}.dump" "$HOME/storagebox/backups/${dir}/${DAY}/" 2>/dev/null || true
-  done
+if [[ "$locate_ok" != "1" ]]; then
+  log "backup location/freshness checks failed — skipping raise"
+  RESULT=fail RC=1 RTO=0
+  : >"$STAGE/db-sizes.txt"
+  RESULT="$RESULT" RTO_SECONDS="$RTO" DB_AGES_FILE="$STAGE/db-ages.txt" \
+    DB_SIZES_FILE="$STAGE/db-sizes.txt" bash "$PUSH_SH" || log "WARN: metric push failed"
+  report "RESULT=fail (backup availability/freshness)"
+  teardown_resources
+  log "done result=${RESULT} rto=${RTO}s"
+  exit 1
 fi
 
-docker pull "${IMAGE:-postgres:16.15-alpine}" >/dev/null
+# ---- live read-only counts (before the raise; prod untouched) ----
+PG_SHARED_C=""; PG_RELAY_C=""; UMAMI_C="$UMAMI_CONTAINER"
+if [[ " $DBS " == *" cmp "* || " $DBS " == *" aisl "* || " $DBS " == *" website "* || " $DBS " == *" biz_metrics "* ]]; then
+  mapfile -t _pgb < <(ssh_host "$CONTABO_B" 'sudo -n docker ps --filter label=coolify.resourceName=pg-shared --format "{{.Names}}"' || true)
+  PG_SHARED_C="${_pgb[0]:-}"
+fi
+if [[ " $DBS " == *" relay "* || " $DBS " == *" relay_dev "* ]]; then
+  mapfile -t _pgr < <(ssh_host "$CONTABO_B" 'sudo -n docker ps --filter label=coolify.resourceName=pg-relay --format "{{.Names}}"' || true)
+  PG_RELAY_C="${_pgr[0]:-}"
+fi
+if [[ " $DBS " == *" umami "* && -z "$UMAMI_C" ]]; then
+  # the umami resource holds app + postgres containers; pick postgres by
+  # container name (Coolify postgres service names contain postgres/pg-;
+  # the .Image field can be a bare digest, so it is not matchable).
+  mapfile -t _pgu < <(ssh_host "$CONTABO_A" "sudo -n docker ps --filter label=coolify.resourceName=${UMAMI_RESOURCE} --format '{{.Names}}'" || true)
+  for _nm in ${_pgu[@]+"${_pgu[@]}"}; do
+    if [[ "$_nm" == *postgres* || "$_nm" == pg-* ]]; then UMAMI_C="$_nm"; break; fi
+  done
+  [[ -n "$UMAMI_C" ]] || log "WARN: umami postgres container not found (label ${UMAMI_RESOURCE})"
+fi
+live_count() { # $1=db $2=table -> prints count or empty
+  local db="$1" table="$2" dest container pguser
+  dest="$(host_of "$db")"
+  case "$(stack_of "$db")" in
+    pg-shared) container="$PG_SHARED_C"; pguser="$PGUSER_SHARED" ;;
+    pg-relay) container="$PG_RELAY_C"; pguser="$PGUSER_RELAY" ;;
+    pg-umami) container="$UMAMI_C"; pguser="$PGUSER_UMAMI" ;;
+  esac
+  [[ -n "$container" ]] || { echo ""; return; }
+  if [[ -z "$pguser" ]]; then
+    # read-only: Coolify bakes the role into the container env (POSTGRES_USER)
+    pguser="$(ssh_host "$dest" "sudo -n docker inspect '$container' --format '{{range .Config.Env}}{{println .}}{{end}}'" 2>/dev/null | sed -n 's/^POSTGRES_USER=//p' | head -1 | tr -d '[:space:]' || true)"
+  fi
+  # NOTE: -q is load-bearing. Without it psql echoes the `SET` command tag,
+  # so the output is `SET250992` and the numeric check below never matches
+  # (every live count degrades to "unavailable") — seen 2026-12-11.
+  local q="SET statement_timeout='${COUNT_TIMEOUT}'; SELECT count(*) FROM \"${table}\";"
+  if [[ -n "$pguser" ]]; then
+    ssh_host "$dest" "sudo -n docker exec '$container' psql -q -U '$pguser' -d '$db' -tAc \"$q\"" 2>/dev/null | tr -d '[:space:]' || true
+  else
+    ssh_host "$dest" "sudo -n docker exec '$container' psql -q -d '$db' -tAc \"$q\"" 2>/dev/null | tr -d '[:space:]' || true
+  fi
+}
+for db in $DBS; do
+  for table in $(key_tables_of "$db"); do
+    c="$(live_count "$db" "$table")"
+    [[ "$c" =~ ^[0-9]+$ ]] && LIVE_COUNT["$db.$table"]="$c" || LIVE_COUNT["$db.$table"]=""
+    log "live ${db}.${table}=${LIVE_COUNT[$db.$table]:-unavailable}"
+  done
+done
 
-export CONTAINER PORT JOBS DBS
+# ---- 3) timed sequential restore ----
+docker pull "${IMAGE:-postgres:16.15-alpine}" >/dev/null
+export CONTAINER PORT JOBS DBS SEQUENTIAL=1
 export DUMPS_DIR="$DUMPS"
 export LOGDIR
 export PGPW_FILE="${PGPW_FILE:-$HOME/tmp/secrets/pg-fast-raise-weekly.pw}"
 mkdir -p "$(dirname "$PGPW_FILE")"
 
-log "timed raise T0"
+log "timed raise T0 (sequential, per-DB times recorded)"
 T0="$(date +%s)"
 set +e
 /usr/bin/time -o "$STAGE/official-time.txt" -v \
@@ -137,23 +296,112 @@ TZ=Europe/Berlin date -d "@$T0" -Iseconds >"$STAGE/OFFICIAL_T0"
 TZ=Europe/Berlin date -d "@$T1" -Iseconds >"$STAGE/OFFICIAL_T1"
 log "timed raise T1 rto=${RTO}s rc=${RC}"
 
+# ---- sizes ----
 SIZES_FILE="$STAGE/db-sizes.txt"
 : >"$SIZES_FILE"
 if docker ps --format '{{.Names}}' | grep -qx "$CONTAINER"; then
   for db in $DBS; do
     bytes="$(docker exec "$CONTAINER" psql -U "${PGUSER:-drill_admin}" -d "$db" -tAc "SELECT pg_database_size(current_database());" 2>/dev/null | tr -d '[:space:]' || true)"
-    [[ "$bytes" =~ ^[0-9]+$ ]] && echo "$db $bytes" >>"$SIZES_FILE"
+    [[ "$bytes" =~ ^[0-9]+$ ]] && echo "$db $bytes" >>"$SIZES_FILE" || true
+    DB_SIZE["$db"]="${bytes:-0}"
   done
 fi
 
-RESULT=fail
-[[ "$RC" -eq 0 ]] && RESULT=pass
+# ---- 4) per-DB sanity: schema + row counts ----
+mkdir -p "$STATE_DIR"
+PREV_FILE="$STATE_DIR/rowcounts.env"
+touch "$PREV_FILE"
+prev_lookup() { sed -n "s/^$1=//p" "$PREV_FILE" | tail -n 1; }
+NEW_COUNTS="$STAGE/rowcounts.new.env"
+: >"$NEW_COUNTS"
+sanity_fail=0
+for db in $DBS; do
+  tables="$(docker exec "$CONTAINER" psql -U "${PGUSER:-drill_admin}" -d "$db" -tAc "SELECT count(*) FROM pg_tables WHERE schemaname='public';" 2>/dev/null | tr -d '[:space:]' || true)"
+  DB_TABLES["$db"]="${tables:-?}"
+  if ! [[ "${tables:-}" =~ ^[0-9]+$ ]] || (( tables == 0 )); then
+    report "DB ${db}: schema check FAILED (public tables: ${tables:-unavailable}) -> FAIL"
+    alert "schema check failed for ${db}" "Restored ${db} has no public tables (got: ${tables:-unavailable})."
+    sanity_fail=1
+    continue
+  fi
+  report "DB ${db}: public tables=${tables} size=${DB_SIZE[$db]:-?}B"
+  for table in $(key_tables_of "$db"); do
+    rc="$(docker exec "$CONTAINER" psql -U "${PGUSER:-drill_admin}" -d "$db" -tAc "SELECT count(*) FROM \"${table}\";" 2>/dev/null | tr -d '[:space:]' || true)"
+    if ! [[ "$rc" =~ ^[0-9]+$ ]]; then
+      report "  table ${table}: MISSING in restored DB -> FAIL"
+      alert "table ${table} missing in restored ${db}" "Restored ${db} has no countable table ${table}."
+      sanity_fail=1
+      continue
+    fi
+    RESTORED_COUNT["$db.$table"]="$rc"
+    echo "$db.$table=$rc" >>"$NEW_COUNTS"
+    live="${LIVE_COUNT[$db.$table]:-}"
+    verdict="OK"
+    if [[ "$live" =~ ^[0-9]+$ ]]; then
+      if (( live > 0 )); then
+        drop_pct=$(( (live - rc) * 100 / live ))
+        if (( drop_pct < 0 )); then drop_pct=0; fi
+        if (( drop_pct >= DROP_ALERT_PCT )); then
+          verdict="FAIL"
+          report "  table ${table}: restored=${rc} live=${live} DROP ${drop_pct}% (>=${DROP_ALERT_PCT}%) -> FAIL"
+          alert "row-count drop ${db}.${table}" "Restored ${rc} vs live ${live} rows (drop ${drop_pct}%, alert at ${DROP_ALERT_PCT}%). Backup may be incomplete or prod lost data."
+          sanity_fail=1
+        elif (( drop_pct >= DROP_WARN_PCT )); then
+          verdict="WARN"
+          report "  table ${table}: restored=${rc} live=${live} drop ${drop_pct}% (>=${DROP_WARN_PCT}% warn)"
+        else
+          report "  table ${table}: restored=${rc} live=${live} (diff ok)"
+        fi
+      else
+        report "  table ${table}: restored=${rc} live=0 (empty on prod, ok)"
+      fi
+    else
+      verdict="WARN"
+      report "  table ${table}: restored=${rc} live=unavailable (no comparison)"
+    fi
+    prev="$(prev_lookup "$db.$table")"
+    if [[ "$prev" =~ ^[0-9]+$ ]] && (( prev > 0 )) && [[ "$rc" =~ ^[0-9]+$ ]]; then
+      prev_drop=$(( (prev - rc) * 100 / prev ))
+      if (( prev_drop < 0 )); then prev_drop=0; fi
+      if (( prev_drop >= DROP_ALERT_PCT )); then
+        report "  table ${table}: vs previous drill ${prev} -> ${rc} DROP ${prev_drop}% -> FAIL"
+        alert "row-count drop vs previous drill ${db}.${table}" "Now ${rc} vs ${prev} last drill (drop ${prev_drop}%)."
+        sanity_fail=1
+      elif (( prev_drop >= DROP_WARN_PCT )); then
+        report "  table ${table}: vs previous drill ${prev} -> ${rc} drop ${prev_drop}% (warn)"
+      fi
+    fi
+    log "census ${db}.${table} restored=${rc} live=${live:-?} prev=${prev:-?} ${verdict}"
+  done
+done
+
+if [[ "$RC" -eq 0 && "$sanity_fail" -eq 0 ]]; then
+  RESULT=pass
+  cp "$NEW_COUNTS" "$PREV_FILE"
+  chmod 600 "$PREV_FILE"
+else
+  RESULT=fail
+  [[ "$RC" -ne 0 ]] && alert "restore failed (rc=${RC})" "Throwaway Postgres restore exited ${RC}. See $STAGE/official-raise.log. RTO ${RTO}s."
+fi
+
+# ---- 5) metrics ----
+TIMES_FILE="$LOGDIR/per-db-times.txt"
+[[ -f "$TIMES_FILE" ]] || : >"$TIMES_FILE"
 DB_SIZES_FILE="$SIZES_FILE" RESULT="$RESULT" RTO_SECONDS="$RTO" \
+  DB_TIMES_FILE="$TIMES_FILE" DB_AGES_FILE="$STAGE/db-ages.txt" \
   bash "$PUSH_SH" || log "WARN: metric push failed (raise rc=${RC})"
 
+report "RESULT=${RESULT} rto=${RTO}s rc=${RC}"
+if [[ -f "$TIMES_FILE" ]]; then
+  while read -r db secs _; do
+    [[ -n "$db" ]] && report "  restore ${db}: ${secs}s"
+  done < "$TIMES_FILE"
+fi
 teardown_resources
 
-find "$HOME/tmp" -maxdepth 1 -type d -name 'pg-fast-raise-weekly*' -mtime +14 -exec rm -rf {} + 2>/dev/null || true
+# literal path (no $) so the rm guard never trips; unique per-run stage
+# dirs are not used — fixed STAGE is overwritten each run instead.
+find /home/alexey/tmp -maxdepth 1 -type d -name 'pg-fast-raise-weekly*' -mtime +14 -exec rm -rf {} + 2>/dev/null || true
 
 log "done result=${RESULT} rto=${RTO}s"
-exit "$RC"
+if [[ "$RESULT" == "pass" ]]; then exit 0; else exit 1; fi

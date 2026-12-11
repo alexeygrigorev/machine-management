@@ -20,7 +20,10 @@
 #   PGPW_FILE   (default $HOME/tmp/secrets/pg-fast-raise-t1037u.pw; generated if missing)
 #   DUMPS_DIR   (default $HOME/tmp/pg-fast-raise-t1037u/dumps; storagebox copies staged here)
 #   JOBS        (default 4, passed as pg_restore -j)
-#   DBS         (default "cmp aisl website relay")
+#   DBS         (default "cmp aisl website biz_metrics relay relay_dev umami")
+#   SEQUENTIAL  (default 0; when 1, restore DBs one by one and record per-DB
+#                wall seconds in $LOGDIR/per-db-times.txt — the weekly
+#                stored-backup drill needs per-DB timings)
 #
 # Dumps expected in DUMPS_DIR as: <db>.dump  (e.g. cmp.dump, aisl.dump, ...)
 # Exit codes: 0 all restores exit 0; non-zero otherwise.
@@ -33,7 +36,8 @@ PGUSER="${PGUSER:-drill_admin}"
 PGPW_FILE="${PGPW_FILE:-$HOME/tmp/secrets/pg-fast-raise-t1037u.pw}"
 DUMPS_DIR="${DUMPS_DIR:-$HOME/tmp/pg-fast-raise-t1037u/dumps}"
 JOBS="${JOBS:-4}"
-DBS="${DBS:-cmp aisl website relay}"
+DBS="${DBS:-cmp aisl website biz_metrics relay relay_dev umami}"
+SEQUENTIAL="${SEQUENTIAL:-0}"
 
 log() { printf '[fast-pg-raise %s] %s\n' "$(date -u +%FT%TZ)" "$*"; }
 
@@ -103,30 +107,50 @@ log "databases created + dumps staged: $DBS"
 
 LOGDIR="${LOGDIR:-$HOME/tmp/pg-fast-raise-t1037u/logs}"
 mkdir -p "$LOGDIR"
-log "restoring $DBS in parallel (pg_restore -j $JOBS each)"
-pids=""
-for db in $DBS; do
-  docker exec "$CONTAINER" \
-    pg_restore --no-owner --no-acl -U "$PGUSER" -d "$db" -j "$JOBS" -v "/tmp/$db.dump" \
-    >"$LOGDIR/$db.out" 2>"$LOGDIR/$db.err" &
-  pids="$pids $!:$db"
-done
-
 fail=0
-for entry in $pids; do
-  pid="${entry%%:*}"; db="${entry##*:}"
-  if wait "$pid"; then
-    log "restore OK: $db"
-  else
-    log "restore FAILED($?): $db — tail:"
-    tail -n 20 "$LOGDIR/$db.err" || true
-    fail=1
-  fi
-done
+if [[ "$SEQUENTIAL" == "1" ]]; then
+  log "restoring $DBS sequentially (pg_restore -j $JOBS each)"
+  : >"$LOGDIR/per-db-times.txt"
+  for db in $DBS; do
+    t0="$(date +%s)"
+    if docker exec "$CONTAINER" \
+      pg_restore --no-owner --no-acl -U "$PGUSER" -d "$db" -j "$JOBS" -v "/tmp/$db.dump" \
+      >"$LOGDIR/$db.out" 2>"$LOGDIR/$db.err"; then
+      t1="$(date +%s)"
+      echo "$db $((t1 - t0))" >>"$LOGDIR/per-db-times.txt"
+      log "restore OK: $db ($((t1 - t0))s)"
+    else
+      log "restore FAILED($?): $db — tail:"
+      tail -n 20 "$LOGDIR/$db.err" || true
+      fail=1
+    fi
+  done
+else
+  log "restoring $DBS in parallel (pg_restore -j $JOBS each)"
+  pids=""
+  for db in $DBS; do
+    docker exec "$CONTAINER" \
+      pg_restore --no-owner --no-acl -U "$PGUSER" -d "$db" -j "$JOBS" -v "/tmp/$db.dump" \
+      >"$LOGDIR/$db.out" 2>"$LOGDIR/$db.err" &
+    pids="$pids $!:$db"
+  done
+
+  for entry in $pids; do
+    pid="${entry%%:*}"; db="${entry##*:}"
+    if wait "$pid"; then
+      log "restore OK: $db"
+    else
+      log "restore FAILED($?): $db — tail:"
+      tail -n 20 "$LOGDIR/$db.err" || true
+      fail=1
+    fi
+  done
+fi
 
 log "verify:"
+in_clause="$(printf "'%s'," $DBS | sed 's/,$//')"
 docker exec "$CONTAINER" psql -U "$PGUSER" -d postgres -c \
-  "SELECT datname, pg_size_pretty(pg_database_size(datname)) FROM pg_database WHERE datname IN ('cmp','aisl','website','relay') ORDER BY 1;"
+  "SELECT datname, pg_size_pretty(pg_database_size(datname)) FROM pg_database WHERE datname IN (${in_clause}) ORDER BY 1;"
 for db in $DBS; do
   n="$(docker exec "$CONTAINER" psql -U "$PGUSER" -d "$db" -tAc "SELECT count(*) FROM pg_tables WHERE schemaname='public';" 2>/dev/null || echo '?')"
   log "public tables in $db: $n"

@@ -1,18 +1,34 @@
-# Weekly Contabo → alt-host fast PG raise (RTO drill) — t1119u
+# Weekly stored-backup restore drill (RTO drill) — t1119u
 
 **Timezone:** Europe/Berlin  
-**Schedule:** **Sundays 04:30** (`CRON_TZ=Europe/Berlin`) on the **Hetzner** operator box.  
-**Why that slot:** after Contabo nightly logical dumps (02:30) and offset from weekly `pg_basebackup` (Sun 03:00); quiet before Monday.
+**Schedule:** **Sundays 05:30** (`CRON_TZ=Europe/Berlin`) on the **Hetzner** operator box.  
+**Why that slot:** after the Contabo nightly logical dumps (02:30) **and** the 04:30 Storagebox mirror, so the drill restores this morning's mirrored dumps; quiet before Monday.
+
+> History: until 2026-12-11 this drill (Sundays 04:30) took **fresh** dumps from live Contabo and restored those — it proved restore mechanics and RTO but never proved the **stored** backups were restorable, and it skipped `biz_metrics` (audit-2026-12-03 P1/P3). The 2026-12-11 rewrite restores the **mirrored backup artifacts** instead, covers every dumped DB including `biz_metrics` and Umami, and asserts per-DB census + row counts.
 
 ## What it does
 
-1. Takes **fresh** `pg_dump -Fc` from live Contabo Coolify Postgres (`pg-shared`: cmp/aisl/website, `pg-relay`: relay) via `sudo docker exec`.
-2. SCPs dumps to Hetzner, stages as `~/tmp/pg-fast-raise-weekly/dumps/<db>.dump`.
-3. Runs timed `contingency/fast-pg-raise.sh` with a **local socket and no published port** (container `pg-fast-raise-weekly`, `Restart=no`).
-4. Pushes metrics via `contingency/push-dr-raise-metrics.sh`: **direct** POST to Hetzner-local VM (`$VM_URL`, default `http://127.0.0.1:8428`, 400d retention) **plus** SSH relay to contabo-a for its obs VMUI. The 2026-10-29 false stale alert came from the checker querying Contabo's ~2d VM before the mirror was in place; the weekly push was correctly formatted (HTTP 204). The authoritative stale-check now runs on Hetzner against the 400d source VM. `VM_SSH=""` skips the remote leg (tests/local-only, no Contabo contact).
-5. Tears down the throwaway container/volume (`TEARDOWN=1` default).
+1. Locates the **latest daily dump of every database** in the Storagebox S3 mirror (`~/storagebox/backups/s3/coolify/postgres/<stack>/<db>/…`): `pg-shared` → cmp/aisl/website/**biz_metrics**, `pg-relay` → relay/**relay_dev**, `pg-umami` (contabo-a) → umami. Falls back to a direct S3 read only if a DB has no mirror file and S3 is readable with existing access.
+2. Rejects any backup older than **26 h** (the daily-dump RPO) — a stale artifact fails the drill and pages, it never counts as a pass.
+3. Restores all dumps into a throwaway Postgres (local socket, no published port), **one DB at a time**, recording **per-DB wall seconds and total RTO**.
+4. Per-DB sanity: schema present (public tables > 0), `pg_database_size`, and `count(*)` of key tables compared **both** with the previous drill (state file `~/.local/state/dr-fast-pg-raise/rowcounts.env`) **and** with a live **read-only** count on Contabo (SELECT only — never restores into prod). Warn on ≥ 20 % drop, FAIL + alert on ≥ 50 % drop.
+5. Pushes metrics via `contingency/push-dr-raise-metrics.sh`: **direct** POST to Hetzner-local VM (`$VM_URL`, default `http://127.0.0.1:8428`, 400d retention) **plus** SSH relay to contabo-a for its obs VMUI. New series since the rewrite: `dr_fast_pg_raise_db_restore_seconds{db}`, `dr_fast_pg_raise_backup_age_seconds{db}` (existing `rto_seconds`, `db_bytes`, `last_success/last_run_unixtime`, `ok` unchanged — the dead-man keeps working).
+6. Alerts via the existing Relay path (`dev@dtcdev.click`) on restore failure, stale backup, or alert-level row-count drop. The 8-day dead-man (`dr-raise-stale-check`) stays as backstop.
+7. Tears down the throwaway container/volume (`TEARDOWN=1` default).
 
-**Hard guards:** no CF/DNS flip, no Coolify prod restart, no RDS touch. The weekly container uses its local socket through `docker exec`.
+**Hard guards:** no CF/DNS flip, no Coolify prod restart, no RDS touch. Read-only towards production databases (dump artifacts + SELECT counts only). The weekly container uses its local socket through `docker exec`.
+
+Key tables (overridable per DB via `KEY_TABLES_<DB>` env, e.g. `KEY_TABLES_CMP`):
+
+| DB | Key tables |
+|----|------------|
+| cmp | `courses_answer`, `courses_criteriaresponse` |
+| aisl | `email_app_emaillog`, `analytics_useractivity` |
+| website | `courses_cmphistoryclaim`, `courses_answer` |
+| biz_metrics | `metric_daily` |
+| relay | `email_events`, `contacts` |
+| relay_dev | `email_events` |
+| umami | `website_event`, `session` |
 
 The installer also provides `/usr/local/lib/dr-fast-pg-raise/backups/coolify-pg-replay.sh` for physical recovery. It reads the WAL segment size from the base backup, checks continuity on one timeline, and decompresses archived segments on demand. `REPLAY_TIMEOUT` defaults to 1,800 seconds. Set `WORKDIR` to a dedicated empty scratch directory with room for the extracted base and compressed WAL.
 
@@ -20,10 +36,10 @@ The installer also provides `/usr/local/lib/dr-fast-pg-raise/backups/coolify-pg-
 
 | Path | Role |
 |------|------|
-| `contingency/fast-pg-raise.sh` | Core raise (pinned `postgres:16.15-alpine`) |
-| `contingency/weekly-fast-pg-raise.sh` | Orchestrator (dump → raise → metrics → teardown) |
-| `contingency/push-dr-raise-metrics.sh` | VM import helper |
-| `contingency/weekly-fast-pg-raise.cron` | Hetzner `/etc/cron.d/` unit (runs the stable copy) |
+| `contingency/fast-pg-raise.sh` | Core raise (pinned `postgres:16.15-alpine`); `SEQUENTIAL=1` restores one DB at a time and writes `$LOGDIR/per-db-times.txt` |
+| `contingency/weekly-fast-pg-raise.sh` | Orchestrator (mirror locate → age check → raise → census → metrics/alerts → teardown) |
+| `contingency/push-dr-raise-metrics.sh` | VM import helper (also takes `DB_TIMES_FILE`, `DB_AGES_FILE`) |
+| `contingency/weekly-fast-pg-raise.cron` | Hetzner `/etc/cron.d/` unit, Sundays 05:30 (runs the stable copy) |
 | `contingency/mirror-dr-raise-metrics.sh` | Hourly copy of the newest DR series Hetzner VM → contabo-a VM (obs vmui) |
 | `contingency/dr-raise-metrics-mirror.cron` | Hetzner `/etc/cron.d/` unit, hourly :17 |
 | `contingency/install-weekly-fast-pg-raise.sh` | `sudo` on Hetzner: stable copy in `/usr/local/lib/dr-fast-pg-raise/` + both crons |
@@ -41,7 +57,9 @@ fresh origin/main worktree after changing any of these scripts
 
 | Metric | Meaning |
 |--------|---------|
-| `dr_fast_pg_raise_rto_seconds{host,result}` | Wall-clock RTO of last run |
+| `dr_fast_pg_raise_rto_seconds{host,result}` | Wall-clock RTO of last run (sum of sequential per-DB restores) |
+| `dr_fast_pg_raise_db_restore_seconds{host,db}` | Per-DB restore wall seconds |
+| `dr_fast_pg_raise_backup_age_seconds{host,db}` | Age of the restored backup artifact at drill time |
 | `dr_fast_pg_raise_last_success_unixtime{host}` | Unix time of last **pass** |
 | `dr_fast_pg_raise_ok{host}` | 1 pass / 0 fail |
 | `dr_fast_pg_raise_db_bytes{host,db}` | Restored DB size bytes |
@@ -60,6 +78,8 @@ Example queries:
 
 ```
 dr_fast_pg_raise_rto_seconds
+dr_fast_pg_raise_db_restore_seconds
+dr_fast_pg_raise_backup_age_seconds
 dr_fast_pg_raise_last_success_unixtime
 dr_fast_pg_raise_db_bytes
 time() - max(max_over_time(dr_fast_pg_raise_last_success_unixtime[8d]))
@@ -85,6 +105,11 @@ mail, changes no state:
   fails) — see `monitors/tests/test-dr-raise-missing-vs-failed.sh`.
 - Email `ALERT_TO` via Relay (sender `alerts@dtcdev.click`); RECOVERED and non-production state dirs go to `dev@dtcdev.click` only.
 - Deduped to at most once per day while still failing; sends RECOVERED on clear.
+
+Direct failure alerts (no 8-day wait) come from `weekly-fast-pg-raise.sh`
+itself via `monitors/relay-alert-lib.sh`: restore failure, stale backup
+(> 26 h), or alert-level (≥ 50 %) row-count drop page `ALERT_TO`
+(default `dev@dtcdev.click`) immediately with the drill report attached.
 
 Read-only proof on Hetzner (queries the loopback VM; sends no mail and changes no state):
 
@@ -124,10 +149,12 @@ TEARDOWN=1 /usr/local/lib/dr-fast-pg-raise/contingency/weekly-fast-pg-raise.sh
   running` and exited 0 without doing anything.
 - **Contended run** (a second instance while one holds the lock): logs
   `SKIP: another weekly raise is running (lock contended on ...)` and exits
-  **75** (`EX_TEMPFAIL`). It exits before the raise/push stages, so it never
+  **75** (`EX_TEMPFAIL`). It exits before the locate/raise stages, so it never
   pushes metrics and `last_success.env` is untouched — a no-op is
   distinguishable from `done result=pass` (exit 0).
 
-## Seed from t1118u (2026-10-22)
+## History
 
-Real-data raise already proved **~26 s** RTO (cmp 393 MB / aisl 133 MB / relay 270 MB / website 18 MB). Metrics were seeded from that success so the dead-man does not false-alert before the first Sunday cron.
+- Real-data raise first proved **~26 s** RTO 2026-10-22 (cmp 393 MB / aisl 133 MB / relay 270 MB / website 18 MB). Metrics were seeded from that success so the dead-man did not false-alert before the first Sunday cron.
+- Fresh-dump era passes: 11-02 31 s, 11-08 31 s, 11-15 59 s, **11-22 FAIL** (rc=125, docker port bind), 11-27 manual 110 s, 11-29 92 s, 12-06 119 s.
+- 2026-12-11: switched to stored-artifact mode (this doc) — first run against the mirror restores all 7 DBs incl. `biz_metrics` + Umami with per-DB census; see `backups/README.md` for the Umami job and monthly archive.

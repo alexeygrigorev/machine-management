@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
-# Daily pg_dump -> S3 for Coolify Contabo Postgres (pg-shared + pg-relay).
+# Daily pg_dump -> S3 for Coolify Contabo Postgres (pg-shared + pg-relay on
+# contabo-b, pg-umami on contabo-a — one copy of this script per node, each
+# node dumps only its local stacks).
 #
-# Runs ON the Coolify data node (contabo-b) as a daily cron job
+# Runs ON the Coolify data node as a daily cron job
 # (see coolify-pg-dump.cron: 30 2 * * * Europe/Berlin).
 #
 # Dumps each database with pg_dump custom format (-Fc), compresses with gzip,
@@ -47,15 +49,20 @@ DAY_PATH="$(TZ=Europe/Berlin date '+%Y/%m/%d')"
 
 PG_SHARED_CONTAINER="${PG_SHARED_CONTAINER:-}"
 PG_RELAY_CONTAINER="${PG_RELAY_CONTAINER:-}"
+PG_UMAMI_CONTAINER="${PG_UMAMI_CONTAINER:-}"
 PG_SHARED_DBS="${PG_SHARED_DBS:-}"     # space-separated, e.g. "cmp aisl website biz_metrics"
 PG_RELAY_DB="${PG_RELAY_DB:-}"         # space-separated, e.g. "relay relay_dev"
+PG_UMAMI_DBS="${PG_UMAMI_DBS:-}"       # space-separated, e.g. "umami" (dumped on contabo-a)
 PGUSER_SHARED="${PGUSER_SHARED:-pgadmin}"
 PGUSER_RELAY="${PGUSER_RELAY:-pgadmin}"
+PGUSER_UMAMI="${PGUSER_UMAMI:-pgadmin}"
 # TCP fallback (only used when *_CONTAINER is empty):
 PGHOST_SHARED="${PGHOST_SHARED:-127.0.0.1}"
 PGPORT_SHARED="${PGPORT_SHARED:-5433}"
 PGHOST_RELAY="${PGHOST_RELAY:-127.0.0.1}"
 PGPORT_RELAY="${PGPORT_RELAY:-5434}"
+PGHOST_UMAMI="${PGHOST_UMAMI:-127.0.0.1}"
+PGPORT_UMAMI="${PGPORT_UMAMI:-5433}"
 
 S3_BUCKET="${S3_BUCKET:-}"
 S3_PREFIX="${S3_PREFIX:-coolify/postgres}"
@@ -64,7 +71,7 @@ S3_PRUNE_ENABLED="${S3_PRUNE_ENABLED:-0}"
 S3_RETENTION_DAYS="${S3_RETENTION_DAYS:-30}"
 
 [[ -n "$S3_BUCKET" ]] || fail "S3_BUCKET is not set (see coolify-pg-dump.env.example)"
-[[ -n "$PG_SHARED_DBS" || -n "$PG_RELAY_DB" ]] || fail "no databases configured (PG_SHARED_DBS / PG_RELAY_DB)"
+[[ -n "$PG_SHARED_DBS" || -n "$PG_RELAY_DB" || -n "$PG_UMAMI_DBS" ]] || fail "no databases configured (PG_SHARED_DBS / PG_RELAY_DB / PG_UMAMI_DBS)"
 
 for bin in docker gzip aws flock; do
   command -v "$bin" >/dev/null 2>&1 || fail "missing required binary on host: $bin"
@@ -72,7 +79,8 @@ done
 
 # pg_dump is only required on host when dumping via TCP fallback (without container exec)
 if { [[ -n "$PG_SHARED_DBS" ]] && [[ -z "$PG_SHARED_CONTAINER" ]]; } || \
-   { [[ -n "$PG_RELAY_DB" ]] && [[ -z "$PG_RELAY_CONTAINER" ]]; }; then
+   { [[ -n "$PG_RELAY_DB" ]] && [[ -z "$PG_RELAY_CONTAINER" ]]; } || \
+   { [[ -n "$PG_UMAMI_DBS" ]] && [[ -z "$PG_UMAMI_CONTAINER" ]]; }; then
   command -v pg_dump >/dev/null 2>&1 || fail "missing required binary on host for TCP dumps: pg_dump (apt install postgresql-client)"
 fi
 
@@ -128,6 +136,11 @@ for db in $PG_RELAY_DB; do
     "$PGHOST_RELAY" "$PGPORT_RELAY" "$db" || FAILED=1
 done
 
+for db in $PG_UMAMI_DBS; do
+  dump_one "pg-umami" "$PG_UMAMI_CONTAINER" "$PGUSER_UMAMI" \
+    "$PGHOST_UMAMI" "$PGPORT_UMAMI" "$db" || FAILED=1
+done
+
 # Local prune (t1146u): hot 1–2d only; also keep newest LOCAL_KEEP_COUNT per DB stem.
 LOCAL_KEEP_COUNT="${LOCAL_KEEP_COUNT:-2}"
 find "$DUMP_DIR" -maxdepth 1 -name '*.dump.gz' -mtime "+${LOCAL_KEEP_DAYS}" -delete 2>/dev/null || true
@@ -142,7 +155,7 @@ fi
 if [[ "$S3_PRUNE_ENABLED" == "1" ]]; then
   log "S3 prune enabled: deleting objects older than ${S3_RETENTION_DAYS}d under s3://${S3_BUCKET}/${S3_PREFIX}/"
   CUTOFF="$(date -u -d "${S3_RETENTION_DAYS} days ago" '+%Y-%m-%dT%H:%M:%SZ')"
-  for stack_db in $(for db in $PG_SHARED_DBS; do echo "pg-shared/${db}"; done; for db in $PG_RELAY_DB; do echo "pg-relay/${db}"; done); do
+  for stack_db in $(for db in $PG_SHARED_DBS; do echo "pg-shared/${db}"; done; for db in $PG_RELAY_DB; do echo "pg-relay/${db}"; done; for db in $PG_UMAMI_DBS; do echo "pg-umami/${db}"; done); do
     if [[ -n "$S3_ENDPOINT_URL" ]]; then
       EP=(--endpoint-url "$S3_ENDPOINT_URL")
     else

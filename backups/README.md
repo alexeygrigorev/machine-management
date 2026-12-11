@@ -10,7 +10,7 @@ panel Auto-Backup (out of scope for DR).
 | What | Value |
 |------|-------|
 | Cron | `30 2 * * *` with `TZ=Europe/Berlin` (see `coolify-pg-dump.cron`) |
-| Where | data node **contabo-b** (`169.58.124.141`) via `/etc/cron.d/coolify-pg-dump` |
+| Where | data node **contabo-b** (`169.58.124.141`) via `/etc/cron.d/coolify-pg-dump` for pg-shared + pg-relay; **contabo-a** (`169.58.119.163`) via its own `/etc/cron.d/coolify-pg-dump` for pg-umami (one copy of the script per node, each node dumps only its local stacks) |
 | Alternative | Coolify Scheduled Task on the data node, same `30 2 * * *` |
 | RPO | ≤ 24 h |
 
@@ -20,6 +20,7 @@ panel Auto-Backup (out of scope for DR).
 |-------|-----------|------------------|
 | **pg-shared** | `cmp`, `aisl`, `website`, `biz_metrics` (one instance, separate DB names) | `PG_SHARED_CONTAINER` (or TCP `PGHOST_SHARED:PGPORT_SHARED`) |
 | **pg-relay** | `relay`, `relay_dev` (own instance, never shared) | `PG_RELAY_CONTAINER` (or TCP `PGHOST_RELAY:PGPORT_RELAY`) |
+| **pg-umami** (contabo-a) | `umami` (Umami analytics, ~18 MB live; Coolify service `postgresql` in resource `umami-analytics`) | `PG_UMAMI_CONTAINER` (or TCP `PGHOST_UMAMI:PGPORT_UMAMI`) |
 
 Exact DB/container names are set in `/etc/coolify-pg-dump.env` on the node —
 this repo keeps **placeholders only**. Coverage 2026-10-23: all nonempty
@@ -88,9 +89,12 @@ Real values live **only** in:
 > per the CDC section.
 
 1. From an operator box (Hetzner RMTHZ):
-   `./backups/install-coolify-pg-dump.sh contabo-b`
+   `./backups/install-coolify-pg-dump.sh contabo-b` (and
+   `./backups/install-coolify-pg-dump.sh contabo-a` for the pg-umami stack)
 2. On contabo-b, fill `/etc/coolify-pg-dump.env` (real container names, DB
-   names, bucket, endpoint, keys) from the Drive doc; `chmod 600`.
+   names, bucket, endpoint, keys) from the Drive doc; `chmod 600`. On
+   contabo-a the env is umami-only (`PG_SHARED_DBS`/`PG_RELAY_DB` empty;
+   S3 keys reused from the node's existing backup env).
 3. Apply the lifecycle rule from `s3-lifecycle.example.json` to the bucket.
 4. Manual first run: `sudo /usr/local/sbin/coolify-pg-dump.sh` → log ends
    `ALL_DONE`, one S3 object per database.
@@ -106,7 +110,9 @@ after the 02:30 pg dumps and 03:30 CP bundles) and:
 
 1. **contabo-direct (since 2026-10-28, t1852u — S3 egress cut):** rsync over
    SSH from the Contabo origin, no AWS credentials, no S3 download:
-   contabo-b `/var/backups/coolify-postgres/*.dump.gz` and
+   contabo-b `/var/backups/coolify-postgres/*.dump.gz` (pg-shared +
+   pg-relay) and contabo-a `/var/backups/coolify-postgres/*.dump.gz`
+   (pg-umami, since 2026-12-11) plus
    `/var/backups/coolify-postgres-base/*.tar.gz` (re-nested into the S3 key
    layout `coolify/postgres/<stack>/<db|base>/Y/M/D/`), the WAL outbox
    `/var/backups/coolify-wal-outbox/coolify/postgres/` (fed per minute by
@@ -135,10 +141,65 @@ Staleness dead-man: `monitors/storagebox-staleness-check.sh` (36h, pages
 `dev@dtcdev.click` via the `alerts` msmtp account);
 install with `./monitors/install-storagebox-staleness-check.sh`.
 
+## Umami analytics backup (contabo-a, live since 2026-12-11)
+
+Umami (`umami.169.58.119.163.sslip.io`) was the only stateful app database with
+no backup at all. It is a Coolify Postgres service (`postgresql` in resource
+`umami-analytics`: container `postgresql-umvzskkvgpzqawmcphzginkq`, DB
+`umami`, ~18 MB live) on **contabo-a**, so the contabo-b dump job cannot see
+it. Coverage is a second copy of the same `coolify-pg-dump.sh` on contabo-a
+with only the `PG_UMAMI_*` stack set (`/etc/coolify-pg-dump.env`, root 600,
+S3 keys reused from the node's existing backup env):
+
+```
+s3://<BACKUP_BUCKET>/coolify/postgres/pg-umami/umami/YYYY/MM/DD/umami-pg-umami-<STAMP>.dump.gz
+```
+
+The Storagebox mirror picks it up from contabo-a (`DUMP_A_HOST`, same flat
+dir layout) into the same S3-key tree, and the S3 `coolify/postgres/`
+lifecycle rule plus `prune-storagebox.sh` both cover the `pg-umami` stack at
+30 days like the other DBs. The weekly stored-backup drill restores it and
+counts `website_event` + `session` rows. Install: `./backups/install-coolify-pg-dump.sh contabo-a`, then write the umami-only env on the node
+(see `coolify-pg-dump.env.example`) and run once manually.
+
+## Monthly indefinite Umami archive (live since 2026-12-11)
+
+The daily Umami dump is a 30-day rolling window. On top of it,
+`backups/umami-monthly-archive.sh` keeps **one snapshot per month, forever**:
+on the 1st at 05:00 Europe/Berlin (`umami-monthly-archive.cron`,
+installed by `install-storagebox-sync.sh`) it copies the latest mirrored
+daily dump to a separate prefix that **no retention rule touches**:
+
+```
+Storagebox: ~/storagebox/backups/s3/coolify/postgres-archive/pg-umami/umami/YYYY/MM/<file>
+S3:         s3://<BACKUP_BUCKET>/coolify/postgres-archive/pg-umami/umami/YYYY/MM/<file>
+```
+
+Indefinite-retention safety (all three hold by design, re-check after any
+retention change):
+
+1. S3 lifecycle (`s3-lifecycle.example.json`) has **no rule** for
+   `coolify/postgres-archive/` — the 30-day rule covers only the
+   `coolify/postgres/` prefix (note the trailing slash: it does not match
+   `coolify/postgres-archive/`).
+2. `prune-storagebox.sh` excludes `*/postgres-archive/*` everywhere
+   (including the empty-dir sweep).
+3. `coolify-pg-dump.sh` in-script S3 prune (default OFF) only iterates the
+   daily stacks, never the archive prefix.
+
+First snapshot: `2026/12/umami-pg-umami-20261211T2313+0100.dump.gz`
+(621,579 B), verified in both the Storagebox mirror and S3. The script is
+idempotent (re-running in the same month is an `EXISTS` no-op) and pages
+`dev@dtcdev.click` via Relay only on failure.
+
 ## Restore pointers
 
-Full procedure: contingency SOP § DB restore (DataTalksClub/dataops-knowledge →
-`coolify-prod-contingency-and-db-backups.md`). Quick pattern from any host
+The weekly drill (`contingency/weekly-fast-pg-raise.sh`, Sundays 05:30) restores
+the **stored daily dumps from the Storagebox mirror** — latest artifact per
+DB, freshness gate 26 h, per-DB sequential timings, schema + key-table
+row-count census vs the previous drill and vs live read-only counts, Relay
+alert on failure/stale/drop. Full procedure: DataTalksClub/dataops-knowledge →
+`coolify-prod-contingency-and-db-backups.md`. Quick pattern from any host
 that can reach the object and the target Postgres:
 
 ```bash
@@ -156,9 +217,11 @@ production restore so the next dump matches the restored state.
 
 | File | Purpose |
 |------|---------|
-| `coolify-pg-dump.sh` | the daily job (dump → gzip → S3 → prune) |
-| `prune-storagebox.sh` | 30d retention for Storagebox off-host copies (dry-run default, `--apply` deletes) |
-| `coolify-pg-dump.cron` | `30 2 * * *` Europe/Berlin entry |
+| `coolify-pg-dump.sh` | the daily job (dump → gzip → S3 → prune); pg-shared + pg-relay stacks (contabo-b) and pg-umami stack (contabo-a) — each node enables only its local stacks |
+| `umami-monthly-archive.sh` | monthly indefinite archive of the latest umami dump → `coolify/postgres-archive/` (Storagebox + S3, no retention) |
+| `umami-monthly-archive.cron` | `0 5 1 * *` Europe/Berlin entry (1st of month, after the daily mirror) |
+| `prune-storagebox.sh` | 30d retention for Storagebox off-host copies (dry-run default, `--apply` deletes); NEVER touches `*/postgres-archive/*` |
+| `coolify-pg-dump.cron` | `30 2 * * *` Europe/Berlin entry (installed per node: contabo-b and contabo-a) |
 | `coolify-pg-dump.env.example` | placeholders for `/etc/coolify-pg-dump.env` |
 | `install-coolify-pg-dump.sh` | operator-box installer (scp + cron, never overwrites env) |
 | `coolify-cp-backup.sh` | **control-plane** job: `coolify-db` dump + encrypted `.env`/SSH-keys bundle → S3 |
@@ -173,9 +236,9 @@ production restore so the next dump matches the restored state.
 | `coolify-wal-archive.sh` | SUPERSEDED by the shipper (kept for reference): direct-upload helper that cannot run inside the Coolify PG container (no aws binary, no mounts) |
 | `coolify-wal-enable.sh` | stages `archive_mode=on` etc. via ALTER SYSTEM; NEVER restarts (operator window) |
 | `coolify-pg-replay.sh` | throwaway-DB replay drill: dump→restore or base+WAL PITR, census + timing |
-| `storagebox-sync.sh` | **Hetzner** daily job: contabo-direct rsync (dumps, basebackups, WAL outbox, control-plane) → `~/storagebox/backups/s3/…` (S3 key layout, no S3 reads), then `edge/acme-backup.sh`, then `prune-storagebox.sh --apply`; tightens perms; writes `s3/.last-sync` |
+| `storagebox-sync.sh` | **Hetzner** daily job: contabo-direct rsync (dumps from contabo-b + pg-umami from contabo-a, basebackups, WAL outbox, control-plane) → `~/storagebox/backups/s3/…` (S3 key layout, no S3 reads), then `edge/acme-backup.sh`, then `prune-storagebox.sh --apply`; tightens perms; writes `s3/.last-sync` |
 | `storagebox-sync.cron` | `30 4 * * *` Europe/Berlin entry (one hour after CP bundles) |
-| `install-storagebox-sync.sh` | Hetzner installer (copies 3 scripts to `/usr/local/sbin`, installs cron) |
+| `install-storagebox-sync.sh` | Hetzner installer (copies 4 scripts to `/usr/local/sbin`, installs daily sync + monthly umami-archive crons) |
 
 ## Control-plane backups (Coolify CP itself — live since 2026-10-22)
 

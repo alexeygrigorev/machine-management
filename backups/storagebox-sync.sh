@@ -13,6 +13,7 @@
 # leg unchanged, so both backup legs still exist with zero S3 egress from
 # the mirror. Sources, mapped into the same tree the S3 keys used:
 #   contabo-b:/var/backups/coolify-postgres/*.dump.gz        (daily dumps)
+#   contabo-a:/var/backups/coolify-postgres/*.dump.gz        (daily umami dump)
 #     -> coolify/postgres/<stack>/<db>/<YYYY>/<MM>/<DD>/<file>
 #   contabo-b:/var/backups/coolify-postgres-base/*.tar.gz    (weekly basebackup)
 #     -> coolify/postgres/<stack>/base/<file>
@@ -23,7 +24,8 @@
 #     -> coolify/control-plane/<host-id>/<YYYY>/<MM>/<DD>/<file>
 #
 # Steps (each logged; exit 0 only if ALL succeed):
-#   1) dumps + basebackup + WAL outbox from contabo-b (WAL age-checked)
+#   1) dumps from contabo-b (pg-shared/pg-relay) + contabo-a (pg-umami),
+#      basebackup + WAL outbox from contabo-b (WAL age-checked)
 #   2) control-plane bundles from contabo-a and contabo-b
 #   3) prune the 3-day WAL outbox on contabo-b (S3 leg retains 30d)
 #   4) edge/acme-backup.sh  (fetch + GPG-encrypt Traefik acme.json, both hosts)
@@ -43,6 +45,8 @@ STORAGEBOX_ROOT="${STORAGEBOX_ROOT:-$HOME/storagebox/backups}"
 STAGING_ROOT="${STAGING_ROOT:-$HOME/.local/state/storagebox-sync}"
 CP_A_HOST="${CP_A_HOST:-contabo-a}"
 CP_B_HOST="${CP_B_HOST:-contabo-b}"
+DUMP_A_HOST="${DUMP_A_HOST:-contabo-a}"   # second pg_dump origin (pg-umami); same flat dir layout
+DUMP_B_HOST="${DUMP_B_HOST:-contabo-b}"   # primary pg_dump origin (pg-shared + pg-relay)
 CP_A_HOST_ID="${CP_A_HOST_ID:-contabo-a-163}"
 CP_B_HOST_ID="${CP_B_HOST_ID:-contabo-b-141}"
 OUTBOX_KEEP_DAYS="${OUTBOX_KEEP_DAYS:-3}"
@@ -130,7 +134,7 @@ map_flat() { # $1 = staging dir, $2 = mode (dump|base|cp), $3 = cp host id
     base="$(basename "$f")"
     case "$mode" in
       dump)
-        if [[ "$base" =~ ^(.+)-(pg-(shared|relay))-([0-9]{4})([0-9]{2})([0-9]{2})T[0-9]{4,6}[+-][0-9]{4}\.dump(\.gz)?$ ]]; then
+        if [[ "$base" =~ ^(.+)-(pg-(shared|relay|umami))-([0-9]{4})([0-9]{2})([0-9]{2})T[0-9]{4,6}[+-][0-9]{4}\.dump(\.gz)?$ ]]; then
           dest_dir="coolify/postgres/${BASH_REMATCH[2]}/${BASH_REMATCH[1]}/${BASH_REMATCH[4]}/${BASH_REMATCH[5]}/${BASH_REMATCH[6]}"
         else
           err "unmatched dump filename: $base"; continue
@@ -171,13 +175,27 @@ log "mirror start (contabo-direct, t1852u)"
 # and only grows weekly, so re-pulling it fresh every day would be wasteful.
 stage_dir() { local d="$STAGING_ROOT/$1"; mkdir -p "$d"; printf '%s' "$d"; }
 
-# 1a) daily pg dumps (flat on contabo-b) -> staging -> nested tree
+# 1a) daily pg dumps (flat on the data nodes) -> staging -> nested tree.
+# contabo-b holds pg-shared + pg-relay; contabo-a holds pg-umami. Filenames
+# carry the stack suffix so both origins share one staging dir safely.
 DUMPS_STAGE="$(stage_dir dumps)"
 if rsync -a --timeout=900 --include='*.dump.gz' --exclude='*' \
-    "${CP_B_HOST}:/var/backups/coolify-postgres/" "$DUMPS_STAGE/"; then
-  log "rsync ok dumps ($(find "${DUMPS_STAGE%/}/" -type f | wc -l) staged)"
+    "${DUMP_B_HOST}:/var/backups/coolify-postgres/" "$DUMPS_STAGE/"; then
+  log "rsync ok dumps (${DUMP_B_HOST}: $(find "${DUMPS_STAGE%/}/" -type f | wc -l) staged)"
 else
-  err "rsync failed for dumps (contabo-b)"
+  err "rsync failed for dumps (${DUMP_B_HOST})"
+fi
+if rsync -a --timeout=900 --include='*.dump.gz' --exclude='*' \
+    "${DUMP_A_HOST}:/var/backups/coolify-postgres/" "$DUMPS_STAGE/"; then
+  log "rsync ok dumps (${DUMP_A_HOST}: $(find "${DUMPS_STAGE%/}/" -type f | wc -l) staged)"
+else
+  # pg-umami starts 2026-12-11: the contabo-a dir may not exist yet on the
+  # very first runs. Warn (not err) only while it is missing/empty.
+  if ssh -o BatchMode=yes "$DUMP_A_HOST" 'test -d /var/backups/coolify-postgres' 2>/dev/null; then
+    err "rsync failed for dumps (${DUMP_A_HOST})"
+  else
+    log "WARN: no dump dir yet on ${DUMP_A_HOST} (umami job not installed?)"
+  fi
 fi
 map_flat "$DUMPS_STAGE" dump
 
