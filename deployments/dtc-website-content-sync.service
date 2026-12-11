@@ -1,0 +1,16 @@
+[Unit]
+Description=Publish new DataTalksClub content, FAQ and docs on the DTC website (10-minute content sync)
+Documentation=https://github.com/DataTalksClub/website/blob/main/_docs/runbooks/data-ingest.md
+OnFailure=dtc-website-content-sync-failure.service
+
+[Service]
+Type=oneshot
+# Dispatches DataTalksClub/website content-sync.yml. The workflow asks
+# production whether each source is already synchronised and exits at once
+# when nothing changed, so most ticks are no-ops. GitHub's own */10 cron for
+# that workflow fired about twice a day (53 runs in three weeks) and the source
+# repositories have no webhook, so a content push waited for somebody to
+# dispatch it by hand; this timer is the schedule. A run that a deploy
+# interrupts is retried by the next tick.
+ExecStart=%h/.local/bin/gh workflow run content-sync.yml --repo DataTalksClub/website --ref main
+TimeoutStartSec=60

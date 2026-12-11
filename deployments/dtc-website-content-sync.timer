@@ -1,0 +1,11 @@
+[Unit]
+Description=Publish new DTC website content every 10 minutes
+
+[Timer]
+# Minutes 03, 13, 23, 33, 43 and 53: clear of the release timer's 07 and 37.
+OnCalendar=*-*-* *:03/10:00
+AccuracySec=30s
+Persistent=false
+
+[Install]
+WantedBy=timers.target

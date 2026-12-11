@@ -1,0 +1,6 @@
+[Unit]
+Description=Report a failed DTC website content sync dispatch
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -c "printf 'To: dev@dtcdev.click\\nFrom: DTC Alerts <alerts@dtcdev.click>\\nSubject: [infra] DTC website content sync dispatch failed\\n\\nThe 10-minute DTC website content sync could not be dispatched; new DataTalksClub content, FAQ and docs stay unpublished until it runs. Inspect journalctl --user -u dtc-website-content-sync.service on the operator host, or publish at once: gh workflow run content-sync.yml --repo DataTalksClub/website --ref main\\n' | ssh -o BatchMode=yes -o ConnectTimeout=10 contabo-a sudo msmtp -a alerts dev@dtcdev.click"
