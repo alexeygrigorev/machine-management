@@ -52,7 +52,7 @@ are not changed by this step.
 | Location | Policy |
 |----------|--------|
 | S3 `coolify/postgres/` | **30 days** via bucket lifecycle (`s3-lifecycle.example.json`, t1143u) |
-| S3 `data/coolify/backups/` (native Coolify schedules) | **30 days** backstop via bucket lifecycle; Coolify itself keeps newest **30** per schedule (`database_backup_retention_amount_s3`) |
+| S3 `data/coolify/backups/` (native Coolify schedules) | **30 days** via bucket lifecycle (`coolify-native-backups-30d`); Coolify native S3 delete is **disabled** (`database_backup_retention_*_s3 = 0/0/0`, intake `2a0450ad`) so the writer never calls `s3:DeleteObject` |
 | S3 `coolify/obs/` | **14 days** (VM/VL day archives — see coolify-observability `docs/retention-s3.md`) |
 | S3 `coolify/control-plane/` | **30 days** via bucket lifecycle |
 | Local node (pg dumps) | newest **1–2 days** (`LOCAL_KEEP_DAYS=2` + `LOCAL_KEEP_COUNT`), pruned by the script |
@@ -60,6 +60,33 @@ are not changed by this step.
 | Storagebox legacy per-area + `edge-tls/` | newest **30 days** via `prune-storagebox.sh` (dry-run default; `--apply` deletes) |
 | In-script S3 prune | backstop only, default **OFF** (`S3_PRUNE_ENABLED=0`) |
 | S3 `coolify/postgres-archive/` + Storagebox mirror `s3/coolify/postgres-archive/` | **kept indefinitely**: no lifecycle rule and no prune area cover this prefix |
+
+### Coolify native S3 cleanup disabled — lifecycle owns expiry (intake `2a0450ad`, fixed 2026-12-12)
+
+The `coolify-s3-backup-writer` IAM user has no `s3:DeleteObject` **by design**
+(aws-infra `main/coolify-backups` README 2026-11-10: `Put`/`Get`/multipart only,
+native prefix under 30-day lifecycle). Coolify's half-hourly
+`CleanupInstanceStuffsJob -> enforceBackupRetention -> removeOldBackups ->
+deleteOldBackupsFromS3 -> deleteBackupsS3` (`bootstrap/helpers/databases.php:291`)
+kept trying to delete old native backups anyway (live: `amount_s3` 30 on
+`dtc-postgres`/`dtc`, 14 on `pg-relay`/`relay` and `pg-shared`/`cmp,aisl,website`),
+so every run logged `RuntimeException: One or more S3 backup files could not be
+deleted.` (4,069 hits in `laravel.log`, still firing 2026-12-12 19:24 UTC).
+Backup **creation** was never affected: latest jobs for all four databases
+succeeded with `s3_uploaded=true`, and the independent host dumps
+(`coolify-pg-dump.sh` 02:30 Berlin) stayed `ALL_DONE`.
+
+Repair (config only — no object/IAM/history mutation): set
+`database_backup_retention_amount_s3 = 0` (days/max already `0`) on the three
+enabled native schedules (`scheduled_database_backups` ids 2, 3, 4; id 1 stays
+disabled). At `0/0/0` `deleteOldBackupsFromS3()` early-returns, so Coolify never
+calls S3 delete; expiry is owned solely by the `coolify-native-backups-30d`
+lifecycle rule. Local retention is untouched (host `rm` path: 7 × `dtc`, 2 ×
+`pg-shared`/`pg-relay`) and schedules stay enabled with `save_s3=true`.
+
+Guard: `backups/check-coolify-native-s3-retention.sh` (read-only, operator box)
+fails with `GUARD_MISMATCH` if any enabled `save_s3` schedule re-arms a native
+S3 threshold; covered by `backups/tests/test-coolify-native-s3-retention.sh`.
 
 
 ## Final CMP dump (old platform shutdown 2026-12-12)

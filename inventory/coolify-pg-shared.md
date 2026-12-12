@@ -38,7 +38,7 @@ verified for all three (`psql -h 127.0.0.1`).
 | Schedule | daily `0 2 * * *` (UTC), enabled |
 | S3 | `save_s3=true` → storage `cwgvijajfjlcj6f5fh4ni0xb` (`dtc-coolify-backups-eu-west-1`, bucket `dtc-coolify-backups-387546586013`) |
 | Scope | `dump_all=false`, `databases_to_backup=cmp,aisl,website` |
-| Retention | 30 × S3, 7 × local |
+| Retention | native S3 delete **disabled** (`*_s3 = 0/0/0`, lifecycle `data/coolify/backups/` 30d owns expiry, intake `2a0450ad` 2026-12-12); 2 × local (host `rm`) |
 
 ## Explicitly NOT done (per brief)
 
