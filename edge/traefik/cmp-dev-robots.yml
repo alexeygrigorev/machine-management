@@ -4,6 +4,13 @@
 # and see the dev host's existing X-Robots-Tag: noindex.
 http:
   routers:
+    cmp-dev-redirect:
+      entryPoints: [http]
+      rule: 'Host(`dev.courses.datatalks.club`)'
+      priority: 300
+      service: noop@internal
+      middlewares: [cmp-dev-robots-noindex, cmp-dev-https]
+
     cmp-dev-robots:
       entryPoints: [https]
       rule: 'Host(`dev.courses.datatalks.club`) && Path(`/robots.txt`) && (Method(`GET`) || Method(`HEAD`))'
@@ -14,6 +21,10 @@ http:
         certResolver: letsencrypt
 
   middlewares:
+    cmp-dev-https:
+      redirectScheme:
+        scheme: https
+        permanent: false
     cmp-dev-missing-robots:
       replacePath:
         path: /__dev_robots_not_found__/
