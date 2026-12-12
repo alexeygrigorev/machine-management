@@ -24,7 +24,7 @@ def render(secret, service):
         raise ValueError('Invalid backend service')
     hosts = ' || '.join(f'Host(`{host}`)' for host in (
         'aishippinglabs.com', 'www.aishippinglabs.com',
-        'prod.aishippinglabs.com', 'aisl-staging.169.58.124.141.sslip.io'))
+        'aisl-staging.169.58.124.141.sslip.io'))
     routers = {}
     for protocol in ('http', 'https'):
         for allow in (True, False):
@@ -50,7 +50,9 @@ def main():
     args = parser.parse_args()
     config = json.loads(run(['ssh', 'hetzner',
         'AWS_PROFILE=main aws cloudfront get-distribution-config --id E2OP0JZ5341CAI --output json']))['DistributionConfig']
-    origin = next(o for o in config['Origins']['Items'] if o['DomainName'] == 'prod.aishippinglabs.com')
+    # prod.aishippinglabs.com was deleted (website intake 984015f0); the origin
+    # DNS name changed, the Terraform origin id did not.
+    origin = next(o for o in config['Origins']['Items'] if o['Id'] == 'aishl-production-origin')
     secret = next(h['HeaderValue'] for h in origin['CustomHeaders']['Items']
                   if h['HeaderName'].lower() == 'x-origin-verify')
     inspect = json.loads(run(['ssh', 'contabo-b',
@@ -64,7 +66,7 @@ def main():
     service = services.pop().removesuffix('@docker') + '@docker'
     content = render(secret, service)
     if not args.apply:
-        print('Plan: gate four AISHL production aliases on HTTP/HTTPS; preserve existing origin and dev routes.')
+        print('Plan: gate three AISHL production aliases on HTTP/HTTPS; preserve existing origin and dev routes.')
         return
     stamp = datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%dT%H%M%SZ')
     command = ('sudo sh -c \'set -eu; p=/data/coolify/proxy/dynamic/aishl-origin.yml; '
