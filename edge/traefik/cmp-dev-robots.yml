@@ -1,0 +1,23 @@
+# Install on Contabo A in /data/coolify/proxy/dynamic/ after CI.
+# The archived CMP app blocks indexed query URLs in its robots.txt.
+# Serve its ordinary 404 for /robots.txt so crawlers can fetch those URLs
+# and see the dev host's existing X-Robots-Tag: noindex.
+http:
+  routers:
+    cmp-dev-robots:
+      entryPoints: [https]
+      rule: 'Host(`dev.courses.datatalks.club`) && Path(`/robots.txt`) && (Method(`GET`) || Method(`HEAD`))'
+      priority: 300
+      service: https-0-qjnpmney8j8ehfuqcmzpjtzt-web-2567@docker
+      middlewares: [cmp-dev-missing-robots, cmp-dev-robots-noindex]
+      tls:
+        certResolver: letsencrypt
+
+  middlewares:
+    cmp-dev-missing-robots:
+      replacePath:
+        path: /__dev_robots_not_found__/
+    cmp-dev-robots-noindex:
+      headers:
+        customResponseHeaders:
+          X-Robots-Tag: noindex
