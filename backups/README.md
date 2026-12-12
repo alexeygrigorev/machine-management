@@ -59,6 +59,31 @@ are not changed by this step.
 | Storagebox S3 mirror (`s3/…`) | newest **30 days**, age-pruned by `prune-storagebox.sh --apply` inside the daily sync (no `--delete` on sync) |
 | Storagebox legacy per-area + `edge-tls/` | newest **30 days** via `prune-storagebox.sh` (dry-run default; `--apply` deletes) |
 | In-script S3 prune | backstop only, default **OFF** (`S3_PRUNE_ENABLED=0`) |
+| S3 `coolify/postgres-archive/` + Storagebox mirror `s3/coolify/postgres-archive/` | **kept indefinitely**: no lifecycle rule and no prune area cover this prefix |
+
+
+## Final CMP dump (old platform shutdown 2026-12-12)
+
+The Course Management Platform was stopped 2026-12-12 (Coolify application
+`cmp-production-rolling-web`, services `cmp-staging` and `cmp-dev`, its three
+scheduled tasks disabled, host watchdog cron commented out). The `cmp`
+database is **kept** inside the shared `pg-shared` server (which also serves
+`website`/`aisl`, so the server stays up); `CONNECT` was revoked from
+`PUBLIC` and `cmp_app`, so the daily dump row above stays scheduled and keeps
+working through the superuser.
+
+Final full dump, taken after the last 09:00 UTC reminder run and before the stop:
+
+* Daily leg (usual prefix, 30-day lifecycle):
+  `s3://dtc-coolify-backups-387546586013/coolify/postgres/pg-shared/cmp/2026/12/12/cmp-pg-shared-20261212T1208+0100.dump.gz`
+  (96,174,884 bytes)
+* Archive leg (indefinite):
+  `s3://dtc-coolify-backups-387546586013/coolify/postgres-archive/pg-shared/cmp/2026/12/cmp-final-20261212.dump.gz`
+  (same bytes) + Storagebox mirror
+  `~/storagebox/backups/s3/coolify/postgres-archive/pg-shared/cmp/2026/12/cmp-final-20261212.dump.gz`
+
+Verified with `gzip -t` on both legs and `pg_restore --list` (106 tables).
+Local copy: `/var/backups/coolify-postgres/` on contabo-b (pruned by `LOCAL_KEEP_DAYS` as usual).
 
 
 ## IAM / bucket (MAIN, 2026-10-22)
