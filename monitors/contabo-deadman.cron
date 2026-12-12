@@ -12,4 +12,7 @@
 # pulling script updates.
 
 # * * * * * /usr/local/sbin/contabo-deadman.sh >> /home/alexey/.local/state/contabo-deadman/cron.log 2>&1
-# 5 8 * * * /usr/local/sbin/contabo-503-digest.sh >> /home/alexey/.local/state/contabo-deadman/503-digest.log 2>&1
+# Daily 08:05 Europe/Berlin: F4 sub-2m 503 digest (silent on clean days) plus
+# the [monitoring-gap] page when F4 metrics are unreachable or absent.
+CRON_TZ=Europe/Berlin
+5 8 * * * /usr/local/sbin/contabo-503-digest.sh >> /home/alexey/.local/state/contabo-deadman/503-digest.log 2>&1

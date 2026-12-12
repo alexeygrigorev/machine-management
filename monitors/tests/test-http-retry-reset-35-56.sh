@@ -46,7 +46,7 @@ run(){ # $1=rc $2=fails $3=tag $4=mode(http|content)
   if [[ $2 -eq 1 ]]; then
     [[ ! -s $TEST_MAIL ]] && pass "$3 recovered without failure mail" || fail "$3 unexpected failure mail"
   else
-    grep -qF "Subject: [coolify-healthcheck] FAIL ($4-relay)" "$TEST_MAIL" && pass "$3 persistent failure alerts" || fail "$3 missing failure mail"
+    grep -qF "Subject: [OUTAGE] [coolify-healthcheck] FAIL ($4-relay)" "$TEST_MAIL" && pass "$3 persistent failure alerts" || fail "$3 missing failure mail"
   fi
 }
 for code in 35 56; do

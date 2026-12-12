@@ -76,8 +76,15 @@ fi
 
 echo "== user cron (minute public probe + daily 503 digest) =="
 CRON_LINE="* * * * * $SCRIPT >> $HOME/.local/state/contabo-deadman/cron.log 2>&1"
+# 08:05 Europe/Berlin wall clock: CRON_TZ pins the digest line to Berlin time
+# (the dead-man probe itself runs every minute, so its zone is irrelevant).
 DIGEST_LINE="5 8 * * * /usr/local/sbin/contabo-503-digest.sh >> $HOME/.local/state/contabo-deadman/503-digest.log 2>&1"
 EXISTING_CRON="$(crontab -l 2>/dev/null || true)"
+if ! grep -q '^CRON_TZ=Europe/Berlin' <<<"$EXISTING_CRON"; then
+  EXISTING_CRON="$(printf '%s\nCRON_TZ=Europe/Berlin' "$EXISTING_CRON")"
+  printf '%s\n' "$EXISTING_CRON" | crontab -
+  echo "cron installed: CRON_TZ=Europe/Berlin (digest wall clock)"
+fi
 install_cron_line() {
   local key="$1" line="$2" stable_path="$3"
   if grep -F "$key" <<<"$EXISTING_CRON" | grep -Fv "$line" | grep -q . \

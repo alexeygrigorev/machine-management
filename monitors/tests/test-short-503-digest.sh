@@ -60,7 +60,7 @@ OUT="$(CONTABO_DEADMAN_ENV_FILE=/nonexistent STATE_DIR="$TMP/state" LOCK_FILE="$
 RC=$?
 set -e
 [[ "$RC" -ne 0 && "$OUT" == *"monitoring gap sent through direct mail"* ]]
-[[ "$(grep -c '^Subject: \[contabo-deadman\] F4 metrics monitoring gap$' "$TMP/mail/messages.txt")" == 1 ]]
+[[ "$(grep -c '^Subject: \[contabo-deadman\] \[monitoring-gap\] F4 metrics monitoring gap$' "$TMP/mail/messages.txt")" == 1 ]]
 
 # A successful scrape-target query is not enough to clear a gap if the range
 # query fails later in the same run.
@@ -75,6 +75,18 @@ OUT="$(CONTABO_DEADMAN_ENV_FILE=/nonexistent STATE_DIR="$TMP/state" LOCK_FILE="$
   PATH="$TMP/bin:/usr/bin:/bin" bash "$SCRIPT" --send 2>&1)"
 RC=$?
 set -e
-[[ "$RC" -ne 0 && "$(grep -c '^Subject: \[contabo-deadman\] F4 metrics monitoring gap$' "$TMP/mail/messages.txt")" == 1 ]]
-! grep -q '^Subject: \[contabo-deadman\] F4 metrics monitoring recovered$' "$TMP/mail/messages.txt"
+[[ "$RC" -ne 0 && "$(grep -c '^Subject: \[contabo-deadman\] \[monitoring-gap\] F4 metrics monitoring gap$' "$TMP/mail/messages.txt")" == 1 ]]
+! grep -q '^Subject: \[contabo-deadman\] \[monitoring-gap\] F4 metrics monitoring recovered$' "$TMP/mail/messages.txt"
+
+# Silent on clean days: an empty 24h matrix sends no digest mail at all.
+cat > "$TMP/range-clean.json" <<'JSON'
+{"status":"success","data":{"resultType":"matrix","result":[]}}
+JSON
+export TEST_UP_JSON="$TMP/up.json" TEST_RANGE_JSON="$TMP/range-clean.json"
+: > "$TMP/mail/messages.txt"
+rm -f "$TMP/state/503-digest-last-sent-date" "$TMP/state/503-metrics-gap.state"
+OUT="$(CONTABO_DEADMAN_ENV_FILE=/nonexistent STATE_DIR="$TMP/state" LOCK_FILE="$TMP/state.lock" \
+  PATH="$TMP/bin:/usr/bin:/bin" bash "$SCRIPT" --send 2>&1)"
+[[ "$OUT" == *"no sub-2m windows"* && "$OUT" == *"staying silent"* ]]
+[[ ! -s "$TMP/mail/messages.txt" ]]
 printf 'PASS: daily short-503 digest and independent metrics-gap page use direct mail\n'

@@ -449,5 +449,81 @@ else
   fail "D25 redirect was treated as healthy -- $out"
 fi
 
+# ---- D26: sustained prod ext FAIL pages with [OUTAGE] (t4280u GAP-07) ----
+SD26="$(mktemp -d -p "$TMP")"
+out="$(run_dm 'node-a' 'svc=https://example.test/bad::"status":"ok"' "$SD26" 0 || true)"
+printf 'STATUS=PENDING\nLAST_ALERT=0\nFAIL_SINCE=%s\n' "$(date -u -d '125 seconds ago' +%s)" > "$SD26/ext-svc.state"
+out="$(run_dm 'node-a' 'svc=https://example.test/bad::"status":"ok"' "$SD26" 0 || true)"
+row26="$(tail -n 1 "$SD26/mail/sent.tsv" 2>/dev/null || true)"
+if [[ "$out" == *'FAIL check=ext-svc'* ]] && [[ "$row26" == *'[OUTAGE]'* ]] \
+  && [[ "$row26" == *"$T_ALARM"* ]]; then
+  pass "D26 sustained prod ext FAIL pages with [OUTAGE] to ALERT_TO"
+else
+  fail "D26 [OUTAGE] subject/recipients (row=[$row26]) -- $out"
+fi
+
+# ---- D27: DRILL=1 pages [DRILL] ops-only, stripping personal recipients ----
+SD27="$(mktemp -d -p "$TMP")"
+printf 'STATUS=PENDING\nLAST_ALERT=0\nFAIL_SINCE=%s\n' "$(date -u -d '125 seconds ago' +%s)" > "$SD27/ext-svc.state"
+out=""; set +e
+out="$(CONTABO_DEADMAN_ENV_FILE="/nonexistent" \
+  STATE_DIR="$SD27" LOCK_FILE="$SD27.lock" DEADMAN_HOSTS="node-a" \
+  DEADMAN_URLS='svc=https://example.test/bad::"status":"ok"' \
+  DEADMAN_FORCE_FAIL=0 DEADMAN_URL_FAILURE_SEC=0 DRILL=1 \
+  LATENCY_PROBES="" LATENCY_PUSH_ENABLED=0 \
+  ALERT_TO="alexey@example.test,$T_ALARM" ALERT_OPS_TO="$T_OPS" \
+  STUB_DM_MAILDIR="$SD27/mail" \
+  PATH="$TMP/stubbin:/usr/bin:/bin" \
+  bash "$SCRIPT" 2>&1)"; rc=$?; set -e
+row27="$(tail -n 1 "$SD27/mail/sent.tsv" 2>/dev/null || true)"
+if [[ $rc -ne 0 && "$row27" == *'[DRILL]'* ]] && [[ "$row27" != *'[OUTAGE]'* ]] \
+  && [[ "$row27" != *'alexey@example.test'* ]]; then
+  pass "D27 DRILL=1 pages [DRILL] ops-only, personal stripped, no [OUTAGE]"
+else
+  fail "D27 DRILL=1 routing (rc=$rc row=[$row27]) -- $out"
+fi
+
+# ---- D28: codes= accepted-status probes (t4280u GAP-07 mod_home) ----
+out=""; set +e; out="$(run_dm 'node-a' 'svc=https://example.test/redirect::codes=200,302' "$(mktemp -d -p "$TMP")" 0)"; rc=$?; set -e
+if [[ $rc -eq 0 && "$out" == *'OK check=ext-svc'* && "$out" == *'accepted: 200,302'* ]]; then
+  pass "D28a codes=200,302 accepts the login redirect as healthy"
+else
+  fail "D28a codes accept (rc=$rc) -- $out"
+fi
+SD28B="$(mktemp -d -p "$TMP")"
+out=""; set +e; out="$(run_dm 'node-a' 'svc=https://example.test/redirect::codes=200' "$SD28B" 0 0 || true)"; set -e
+if [[ "$out" == *'FAIL check=ext-svc'* ]] && grep -q 'FAIL.*ext-svc' "$SD28B/mail/sent.tsv" \
+  && grep -q '\[OUTAGE\]' "$SD28B/mail/sent.tsv"; then
+  pass "D28b codes=200 rejects the 302 as a probe failure"
+else
+  fail "D28b codes reject -- $out"
+fi
+SD28C="$(mktemp -d -p "$TMP")"
+out=""; set +e; out="$(run_dm 'node-a' 'svc=https://example.test/unknown-path::codes=200,302' "$SD28C" 0 0 || true)"; set -e
+if [[ "$out" == *'FAIL check=ext-svc'* ]]; then
+  pass "D28c transport failure FAILs even with codes= accepted"
+else
+  fail "D28c codes transport -- $out"
+fi
+
+# ---- D29: compiled-in 9-app defaults (t4280u GAP-07) ----
+D29=1
+for probe in 'courses_api=' 'website_ready=' 'relay_health=' 'aishl_ping=' \
+    'hub_health=https://hub.dtcdev.click/health' \
+    'dataops_health=https://ops.dtcdev.click/api/health' \
+    'dapier_health=https://dapier.dtcdev.click/health' \
+    'mod_home=https://mod.dtcdev.click/::codes=200,302' \
+    'certificates_canary=https://certificate.datatalks.club/index.html'; do
+  grep -qF "$probe" "$SCRIPT" || { D29=0; echo "missing default probe: $probe"; }
+done
+grep -qF 'dapier_home=https://dapier.dtcdev.click/health::dapier' "$SCRIPT" || { D29=0; echo "LATENCY dapier not on /health"; }
+grep -qF 'hub_home=https://hub.dtcdev.click/health::hub' "$SCRIPT" || { D29=0; echo "LATENCY hub not on /health"; }
+grep -qF 'ops_home=https://ops.dtcdev.click/api/health::ops' "$SCRIPT" || { D29=0; echo "LATENCY ops not on /api/health"; }
+if [[ "$D29" -eq 1 ]]; then
+  pass "D29 defaults cover all 9 apps with health-endpoint latency probes"
+else
+  fail "D29 9-app defaults"
+fi
+
 echo "---- $PASS passed, $FAILN failed ----"
 [[ "$FAILN" -eq 0 ]]

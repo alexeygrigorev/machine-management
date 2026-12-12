@@ -43,6 +43,11 @@ fi
 # shellcheck disable=SC1090
 source "${RELAY_ALERT_LIB:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/relay-alert-lib.sh}"
 
+# Spec (t4280u GAP-07): DRILL=1 forces drill routing for the whole run — every
+# alert goes ops-only (never Alexey) with a [DRILL] subject prefix instead of
+# [OUTAGE]. Canonical flag; maps onto the DRILL_MODE/TEST_MODE gates below.
+if [[ "${DRILL:-0}" == "1" ]]; then DRILL_MODE=1; fi
+
 log() { printf '%s %s\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "$*"; }
 
 # Reserved test hosts must never become live monitor targets, even when public
@@ -308,11 +313,13 @@ SKIP_PUBLIC_HTTP_CHECKS="${SKIP_PUBLIC_HTTP_CHECKS:-0}"
 # CMP home + one course page, AISHL home + one content page, Relay /health,
 # website home + /events/past, plus the 3 AWS-hosted services for AC1
 # (hub/ops/dapier never pass through the Contabo Traefik proxies, so probes
-# are their only per-service latency source). Service label groups PromQL p95
+# are their only per-service latency source). Hub/ops/dapier targets are
+# health endpoints (cheap and meaningful; the old bare "/" pages returned 200
+# while saying nothing about API health). Service label groups PromQL p95
 # per service (cmp, aisl, relay, website, hub, ops, dapier). TTFB/total
 # recorded even on HTTP 4xx/5xx (status label preserves the code); curl
 # transport failures record -1. Health endpoint checks remain separate.
-LATENCY_PROBES="${LATENCY_PROBES-cmp_home=https://courses.datatalks.club/::cmp cmp_course=https://courses.datatalks.club/ml-zoomcamp-2026/::cmp aisl_home=https://aishippinglabs.com/::aisl aisl_content=https://aishippinglabs.com/blog/what-does-an-ai-engineer-do::aisl relay_health=https://relay.datatalks.club/health/::relay website_home=https://datatalks.club/::website website_events_past=https://datatalks.club/events/past::website hub_home=https://hub.dtcdev.click/::hub ops_home=https://ops.dtcdev.click/::ops dapier_home=https://dapier.dtcdev.click/::dapier}"
+LATENCY_PROBES="${LATENCY_PROBES-cmp_home=https://courses.datatalks.club/::cmp cmp_course=https://courses.datatalks.club/ml-zoomcamp-2026/::cmp aisl_home=https://aishippinglabs.com/::aisl aisl_content=https://aishippinglabs.com/blog/what-does-an-ai-engineer-do::aisl relay_health=https://relay.datatalks.club/health/::relay website_home=https://datatalks.club/::website website_events_past=https://datatalks.club/events/past::website hub_home=https://hub.dtcdev.click/health::hub ops_home=https://ops.dtcdev.click/api/health::ops dapier_home=https://dapier.dtcdev.click/health::dapier}"
 LATENCY_PUSH_ENABLED="${LATENCY_PUSH_ENABLED:-1}"
 # Contabo hosts reach VM over WireGuard; Hetzner deadman overrides via SSH.
 LATENCY_PUSH_URL="${LATENCY_PUSH_URL:-http://10.100.0.1:8429/api/v1/import/prometheus}"
@@ -426,6 +433,17 @@ ${body}"
     fi
   fi
   local full_subject="[coolify-healthcheck] ${subject} (${name})"
+  # Routing policy (t4280u): prod user-facing FAIL/ESCALATION (http-*/content-*
+  # app probes) pages wake the Developer, so they carry [OUTAGE]; drill runs
+  # stay ops-only with [DRILL]. Infra checks (pg/dump/wal/disk) and WARN/
+  # RECOVERED keep their plain ops subjects.
+  if [[ "$subject" == FAIL* || "$subject" == ESCALATION* ]]; then
+    if [[ "${DRILL_MODE:-0}" == "1" ]]; then
+      full_subject="[DRILL] ${full_subject}"
+    elif [[ "$gated" == 1 && ( "$name" == http-* || "$name" == content-* ) ]]; then
+      full_subject="[OUTAGE] ${full_subject}"
+    fi
+  fi
   local sent="no"
   # Policy (t1885u / 3bf25bda AC2 & AC4):
   # 1. RECOVERED, WARN, dev-surface checks (*_dev), and drills/tests NEVER email alexey@.

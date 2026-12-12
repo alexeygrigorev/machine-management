@@ -32,6 +32,11 @@ if [[ -f "$ENV_FILE" ]]; then
   set -a; source "$ENV_FILE"; set +a
 fi
 
+# Spec (t4280u GAP-07): DRILL=1 forces drill routing for the whole run — every
+# alert goes ops-only (never Alexey) with a [DRILL] subject prefix instead of
+# [OUTAGE]. Canonical flag; maps onto the long-standing DRILL_MODE gate below.
+if [[ "${DRILL:-0}" == "1" ]]; then DRILL_MODE=1; fi
+
 log() { printf '%s %s\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "$*"; }
 
 # Split a "url::marker" rest-string on the LAST '::' outside IPv6 brackets:
@@ -73,7 +78,12 @@ DEADMAN_REMOTE_LOG="${DEADMAN_REMOTE_LOG:-/var/log/coolify-healthcheck.log}"
 DEADMAN_MAX_LOG_AGE_SEC="${DEADMAN_MAX_LOG_AGE_SEC:-600}"
 # External public probes, name=url[::marker] (marker is optional; if present,
 # body is lowercased + whitespace-stripped before fixed-string match).
-DEADMAN_URLS="${DEADMAN_URLS:-courses_api=https://courses.datatalks.club/api/health/::\"status\":\"ok\" website_ready=https://datatalks.club/health/ready::\"status\":\"ready\" relay_health=https://relay.datatalks.club/health/::\"service\":\"relay\" aishl_ping=https://aishippinglabs.com/ping}"
+# A marker of the form codes=200,302 accepts those HTTP statuses instead of
+# matching the body (used for endpoints that redirect when logged out, e.g.
+# mod.dtcdev.click -> 302 to the login page; any 5xx/timeout/TLS error still
+# FAILs). 9-app coverage (t4280u GAP-07): CMP, website, Relay, AISL plus Hub,
+# DataOps, Dapier, mod and the certificate canary — all off-Contabo from here.
+DEADMAN_URLS="${DEADMAN_URLS:-courses_api=https://courses.datatalks.club/api/health/::\"status\":\"ok\" website_ready=https://datatalks.club/health/ready::\"status\":\"ready\" relay_health=https://relay.datatalks.club/health/::\"service\":\"relay\" aishl_ping=https://aishippinglabs.com/ping hub_health=https://hub.dtcdev.click/health::\"service\":\"hub2\" dataops_health=https://ops.dtcdev.click/api/health::\"status\":\"ok\" dapier_health=https://dapier.dtcdev.click/health::\"service\":\"dapier\" mod_home=https://mod.dtcdev.click/::codes=200,302 certificates_canary=https://certificate.datatalks.club/index.html::amazonroute53gettingstarted}"
 HTTP_TIMEOUT="${HTTP_TIMEOUT:-15}"
 DEADMAN_HTTP_TIMEOUT="${DEADMAN_HTTP_TIMEOUT:-8}"
 DEADMAN_HTTP_RETRIES="${DEADMAN_HTTP_RETRIES:-0}"
@@ -88,7 +98,9 @@ DEADMAN_FORCE_FAIL="${DEADMAN_FORCE_FAIL:-0}"
 # through the Contabo Traefik proxies, so probes are their only AC1 coverage).
 # Hetzner has no WireGuard to 10.100.0.1, so push goes via SSH to contabo-a
 # by default. Health endpoint checks remain separate from these page probes.
-LATENCY_PROBES="${LATENCY_PROBES:-cmp_home=https://courses.datatalks.club/::cmp cmp_course=https://courses.datatalks.club/ml-zoomcamp-2026/::cmp aisl_home=https://aishippinglabs.com/::aisl aisl_content=https://aishippinglabs.com/blog/what-does-an-ai-engineer-do::aisl relay_health=https://relay.datatalks.club/health/::relay website_home=https://datatalks.club/::website website_events_past=https://datatalks.club/events/past::website hub_home=https://hub.dtcdev.click/::hub ops_home=https://ops.dtcdev.click/::ops dapier_home=https://dapier.dtcdev.click/::dapier}"
+# Hub/ops/dapier latency targets are health endpoints (cheap and meaningful;
+# the old bare "/" pages returned 200 while saying nothing about API health).
+LATENCY_PROBES="${LATENCY_PROBES:-cmp_home=https://courses.datatalks.club/::cmp cmp_course=https://courses.datatalks.club/ml-zoomcamp-2026/::cmp aisl_home=https://aishippinglabs.com/::aisl aisl_content=https://aishippinglabs.com/blog/what-does-an-ai-engineer-do::aisl relay_health=https://relay.datatalks.club/health/::relay website_home=https://datatalks.club/::website website_events_past=https://datatalks.club/events/past::website hub_home=https://hub.dtcdev.click/health::hub ops_home=https://ops.dtcdev.click/api/health::ops dapier_home=https://dapier.dtcdev.click/health::dapier}"
 LATENCY_PUSH_ENABLED="${LATENCY_PUSH_ENABLED:-1}"
 LATENCY_PUSH_URL="${LATENCY_PUSH_URL:-http://10.100.0.1:8429/api/v1/import/prometheus}"
 LATENCY_PUSH_SSH_HOST="${LATENCY_PUSH_SSH_HOST:-contabo-a}"
@@ -244,6 +256,16 @@ ${body}"
     fi
   fi
   local full_subject="[contabo-deadman] ${subject} (${name})"
+  # Routing policy (t4280u): prod user-facing FAIL/ESCALATION pages wake the
+  # Developer, so they carry [OUTAGE]; drill runs ([DRILL]) stay ops-only and
+  # never wake. Latency/misconfig/digest/dev checks keep their plain subjects.
+  if [[ "$subject" == FAIL* || "$subject" == ESCALATION* ]]; then
+    if [[ "${DRILL_MODE:-0}" == "1" ]]; then
+      full_subject="[DRILL] ${full_subject}"
+    elif [[ "$gated" == 1 ]]; then
+      full_subject="[OUTAGE] ${full_subject}"
+    fi
+  fi
   local sent="no"
   local to_csv
   if [[ -n "$to_override" ]]; then
@@ -414,6 +436,19 @@ check_url() {
   monitor_misconfig_clear "$name"
   if [[ "$rc" -ne 0 ]]; then
     record_url_failure "$name" "External probe for '${1}' (${url}) failed: curl rc=${rc}."
+    rm -f "$body_file"; return
+  fi
+  if [[ "$marker" =~ ^codes=[0-9][0-9,]*$ ]]; then
+    # Accepted-status probe (e.g. mod_home ::codes=200,302): the endpoint
+    # redirects logged-out browsers, so 200-or-redirect is healthy while any
+    # 5xx/timeout/TLS error FAILs. No body-marker matching on this path.
+    local accept=",${marker#codes=},"
+    if [[ "$accept" == *",${code},"* ]]; then
+      log "OK check=${name}: ${url} -> ${code} (accepted: ${marker#codes=})"
+      mark_ok "$name"
+    else
+      record_url_failure "$name" "External probe for '${1}' (${url}) returned HTTP ${code} (accepted: ${marker#codes=})."
+    fi
     rm -f "$body_file"; return
   fi
   if [[ "$code" != 200 ]]; then

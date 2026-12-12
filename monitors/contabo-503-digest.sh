@@ -86,7 +86,7 @@ notify_gap() {
   fi
   local body="F4 503 digest cannot confirm the Traefik metrics path: ${detail}. Check VictoriaMetrics, the Traefik scrape targets, and the Hetzner SSH path."
   [[ "$MODE" == "--dry-run" ]] && { printf '[monitoring-gap] %s\n' "$body"; return 0; }
-  if ! send_mail "[contabo-deadman] F4 metrics monitoring gap" "$body"; then
+  if ! send_mail "[contabo-deadman] [monitoring-gap] F4 metrics monitoring gap" "$body"; then
     log "ERROR F4 metrics monitoring gap mail failed; will retry next run"
     return 1
   fi
@@ -106,7 +106,7 @@ clear_gap() {
     printf '[monitoring-gap] recovered\n'
     return 0
   fi
-  if ! send_mail "[contabo-deadman] F4 metrics monitoring recovered" \
+  if ! send_mail "[contabo-deadman] [monitoring-gap] F4 metrics monitoring recovered" \
     "VictoriaMetrics and both Traefik scrape targets are responding again."; then
     log "ERROR F4 metrics recovery mail failed; the failed state remains recorded"
     return 1
@@ -146,6 +146,12 @@ clear_gap
 
 if [[ "$MODE" == "--dry-run" ]]; then
   printf '%s\n' "$body"
+  exit 0
+fi
+# Silent on clean days: a digest that always mails trains operators to ignore
+# it. The per-day stamp below only records days an actual digest went out.
+if grep -q 'No short 5xx windows' <<<"$body"; then
+  log "OK daily short 503 digest: no sub-2m windows in the past 24h; staying silent"
   exit 0
 fi
 digest_date="$(date -u -d "@$END" '+%Y-%m-%d')"

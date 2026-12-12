@@ -529,5 +529,54 @@ else
   fail "T21 auto-skip backup checks (rc=$rc) -- $out"
 fi
 
+# ---- T22-T24: [OUTAGE]/[DRILL] subject routing (t4280u GAP-07) ----
+# Content/http FAILs route via Relay first; force the SES fallback with a dead
+# datamailer so the subject is capturable from the msmtp stub log.
+run_content_mail() { # $1=CONTENT_CHECKS [$2=DRILL flag 0/1]
+  local statedir
+  statedir="$(mktemp -d -p "$TMP")"
+  : > "$TMP/hcmail"; : > "$TMP/hcmail-args"
+  printf '%s\n' 'SKIP_PG_SHARED=1' 'SKIP_PG_RELAY=1' 'ALERT_TO=test@example.invalid.test' > "$TMP/env-content-mail"
+  COOLIFY_HEALTHCHECK_ENV_FILE="$TMP/env-content-mail" \
+  STATE_DIR="$statedir" \
+  LOCK_FILE="$TMP/hclock-$RANDOM" \
+  APP_URLS="" \
+  CONTENT_CHECKS="$1" \
+  LATENCY_PROBES="" \
+  LATENCY_PUSH_ENABLED=0 \
+  SKIP_DISK_CHECK=1 SKIP_BACKUP_CHECKS=1 CHECK_CMP_CALLBACKS=0 SKIP_CREATED_CHECK=1 \
+  DRILL="${2:-0}" \
+  HC_MAIL_LOG="$TMP/hcmail" HC_MAIL_ARGS="$TMP/hcmail-args" \
+  DATAMAILER_BIN=/bin/false \
+  PATH="$TMP/cbin:/usr/bin:/bin" \
+  bash "$SCRIPT" 2>&1
+}
+# T22: prod content 500 FAIL carries [OUTAGE], never [DRILL]
+out=""; set +e; out="$(run_content_mail 'svc=https://127.0.0.1/fivehundred::"status":"ok"' 0)"; rc=$?; set -e
+if [[ $rc -ne 0 && "$out" == *'FAIL check=content-svc'* ]] \
+  && grep -q '^Subject: \[OUTAGE\] \[coolify-healthcheck\] FAIL (content-svc)' "$TMP/hcmail" \
+  && ! grep -q '\[DRILL\]' "$TMP/hcmail"; then
+  pass "T22 prod content FAIL pages [OUTAGE]"
+else
+  fail "T22 [OUTAGE] subject (rc=$rc) -- $out"
+fi
+# T23: DRILL=1 turns the same FAIL into an ops-only [DRILL] page
+out=""; set +e; out="$(run_content_mail 'svc=https://127.0.0.1/fivehundred::"status":"ok"' 1)"; rc=$?; set -e
+if [[ $rc -ne 0 && "$out" == *'FAIL check=content-svc'* ]] \
+  && grep -q '^Subject: \[DRILL\] \[coolify-healthcheck\] FAIL (content-svc)' "$TMP/hcmail" \
+  && ! grep -q '\[OUTAGE\]' "$TMP/hcmail"; then
+  pass "T23 DRILL=1 pages [DRILL] with no [OUTAGE]"
+else
+  fail "T23 [DRILL] subject (rc=$rc) -- $out"
+fi
+# T24: health-endpoint latency defaults (t4280u GAP-07 dapier /health fix)
+if grep -qF 'dapier_home=https://dapier.dtcdev.click/health::dapier' "$SCRIPT" \
+  && grep -qF 'hub_home=https://hub.dtcdev.click/health::hub' "$SCRIPT" \
+  && grep -qF 'ops_home=https://ops.dtcdev.click/api/health::ops' "$SCRIPT"; then
+  pass "T24 latency defaults probe hub/ops/dapier health endpoints"
+else
+  fail "T24 health-endpoint latency defaults"
+fi
+
 echo "---- $PASS passed, $FAILN failed ----"
 [[ "$FAILN" -eq 0 ]]

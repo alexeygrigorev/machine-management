@@ -74,7 +74,7 @@ if [[ $RC2 -ne 0 ]] && echo "$OUT2" | grep -q 'FAIL check=http-relay'; then pass
 else fail "exhaust rc=$RC2"
 fi
 if [[ -f "$TEST_MAIL" ]] && grep -qF 'To: retry-test@example.test' "$TEST_MAIL" &&
-   grep -qF 'Subject: [coolify-healthcheck] FAIL (http-relay)' "$TEST_MAIL" &&
+   grep -qF 'Subject: [OUTAGE] [coolify-healthcheck] FAIL (http-relay)' "$TEST_MAIL" &&
    ! grep -qE 'alexey@datatalks.club|dev@dtcdev.click' "$TEST_MAIL"; then
   pass "synthetic failure mail captured locally with test recipients"
 else fail "test mail isolation"
