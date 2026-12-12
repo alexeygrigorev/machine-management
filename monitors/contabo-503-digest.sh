@@ -43,12 +43,15 @@ END="$(date +%s)"
 START=$((END - 86400))
 fetch_vm_query() {
   local endpoint="$1" query="$2" start="$3" end="$4" payload
-  payload="$(printf 'set -euo pipefail\nSTART=%q\nEND=%q\nQUERY=%q\nAPI=%q\n' \
+  # NOTE: $(...) strips the printf trailing newline, so each appended command
+  # must start with its own newline or it glues onto the API= line and the
+  # remote bash fails (2026-12-12 live dry-run: "API: unbound variable").
+  payload="$(printf 'set -euo pipefail\nSTART=%q\nEND=%q\nQUERY=%q\nAPI=%q' \
     "$start" "$end" "$query" "$VM_API_URL")"
   if [[ "$endpoint" == "query_range" ]]; then
-    payload+=$'curl -fsSG --max-time 30 --data-urlencode "query=$QUERY" --data-urlencode "start=$START" --data-urlencode "end=$END" --data-urlencode "step=60" "$API/api/v1/query_range"\n'
+    payload+=$'\ncurl -fsSG --max-time 30 --data-urlencode "query=$QUERY" --data-urlencode "start=$START" --data-urlencode "end=$END" --data-urlencode "step=60" "$API/api/v1/query_range"\n'
   else
-    payload+=$'curl -fsSG --max-time 15 --data-urlencode "query=$QUERY" --data-urlencode "time=$END" "$API/api/v1/query"\n'
+    payload+=$'\ncurl -fsSG --max-time 15 --data-urlencode "query=$QUERY" --data-urlencode "time=$END" "$API/api/v1/query"\n'
   fi
   printf '%s' "$payload" | timeout "$VM_SSH_TIMEOUT" ssh -o BatchMode=yes -o ConnectTimeout=10 "$VM_SSH_HOST" bash -s
 }

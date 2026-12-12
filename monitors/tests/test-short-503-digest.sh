@@ -9,7 +9,15 @@ trap 'rm -rf "$TMP"' EXIT
 mkdir -p "$TMP/bin" "$TMP/state" "$TMP/mail"
 cat > "$TMP/bin/ssh" <<'STUB'
 #!/usr/bin/env bash
+# Validate the remote payload structure (2026-12-12: the API=/curl glue bug):
+# the API assignment and the curl command must arrive on separate lines,
+# otherwise the remote `bash -s` (set -u) fails before querying.
 input="$(cat)"
+printf '%s' "$input" > "$TEST_MAIL_DIR/stdin-last.txt"
+if ! grep -q '^API=' <<<"$input" || ! grep -q '^curl ' <<<"$input"; then
+  echo "stub ssh: malformed remote payload (API=/curl must be separate lines)" >&2
+  exit 99
+fi
 if grep -q 'traefik_router_requests_total' <<<"$input"; then
   cat "$TEST_RANGE_JSON"
 else
