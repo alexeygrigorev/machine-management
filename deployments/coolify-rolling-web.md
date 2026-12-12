@@ -83,11 +83,15 @@ Each minute the follower:
    web stays on its current release. Each private release deployment
    force-recreates its source web, so the follower reports `waiting` (exit 0)
    for up to 15 minutes from the first unavailable poll, tracked in
-   `~/.local/state/coolify-rolling-web-source.json`. A missing `web-<uuid>`
-   (`docker inspect` prints `[]` and "no such object") counts as unavailable.
-   An outage not observed for 5 minutes starts a new window. A source that
-   stays unavailable longer fails the unit and alerts. Other failures,
-   including SSH errors, alert at once.
+   `~/.local/state/coolify-rolling-web-source.json`. A stopped or missing
+   `web-<uuid>` reports `no-running-container`. A running source with no
+   healthy release reports `no-healthy-container`. A five-minute gap in
+   observations restarts the grace period for an outage that has yet to
+   alert. At the end of the grace period the follower sends one source
+   alert and keeps the outage open across polls and observation gaps. The
+   next successful reconciliation sends one recovery notice and clears
+   the outage. Failed deliveries are retried. Other errors, including SSH
+   errors, still fail the unit and invoke its usual failure notification.
 2. Requires an immutable tag in the expected image repository. AISHL's
    `deploy-dev.yml` tags include the GitHub run ID, attempt, and full commit
    SHA; Relay and CMP use dated tags. For the website, require the healthy
@@ -476,6 +480,47 @@ After accepting each public app separately, start
 `systemctl --user start coolify-rolling-web.timer`. Inspect failures with
 `journalctl --user -u coolify-rolling-web.service`; failed runs also invoke the
 independent on-host health monitor.
+
+## CMP stop and restore
+
+| Coolify resource | Kind | UUID |
+|---|---|---|
+| `cmp-production-rolling-web` | Application | `9gqubsq4lxubaxm27v1mtq9u` |
+| `cmp-staging` | Service and release source | `avcfd5kwb7cj9r1tx4ygjs6v` |
+| `cmp-dev` | Service | `qjnpmney8j8ehfuqcmzpjtzt` |
+
+Use the operator host for the status checks. Select each resource in Coolify
+by UUID. The checks query the three resources through the existing API
+tunnel and require their registered names to match this table.
+
+1. For an authorized public stop, run the following check both before and
+   after the stop. It refuses to pass if either private service is stopped,
+   unhealthy, or unavailable through the API. If it fails, restore the
+   private services and rerun the check. Keep both services running throughout
+   the maintenance window. Use Coolify's **Stop** action only for the public
+   application after pausing the operator's `coolify-rolling-web.timer` and
+   waiting for any active follower run to finish.
+
+   ```bash
+   python3 ~/.local/lib/coolify-rolling-web/current/coolify-rolling-web.py \
+     --config ~/.config/coolify-rolling-web.json --check-cmp-maintenance stop
+   ```
+
+2. To restore, inspect both private services and the public application in
+   Coolify. Start each stopped resource, beginning with `cmp-staging` and
+   `cmp-dev`, then the public application. Wait for healthy status. Run the
+   following check before declaring restoration complete. If it fails,
+   inspect and resolve the status of the named resource in Coolify.
+   PostgreSQL stays on Contabo Coolify throughout.
+
+   ```bash
+   python3 ~/.local/lib/coolify-rolling-web/current/coolify-rolling-web.py \
+     --config ~/.config/coolify-rolling-web.json --check-cmp-maintenance after-restore
+   ```
+
+3. Resume `coolify-rolling-web.timer` if paused. Confirm `cmp: in-sync` in
+   `journalctl --user -u coolify-rolling-web.service` and check the public
+   and development routes.
 
 ## Resource budgets and host runtime guards
 

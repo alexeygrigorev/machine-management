@@ -74,6 +74,21 @@ class FailureRoutingTests(unittest.TestCase):
         self.assertEqual(result.returncode, 2)
         self.assertIsNone(mail)
 
+    def test_cmp_source_mail_names_staging_and_keeps_diagnostics_fixed(self):
+        result, mail, _ = self.send('source-unavailable', 'cmp', 'no-running-container')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('Subject: [infra] CMP release source (cmp-staging) unavailable\n', mail)
+        self.assertIn('The source web container is stopped or missing.', mail)
+
+        result, mail, _ = self.send('source-recovered', 'cmp')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('Subject: [infra] CMP release source (cmp-staging) recovered\n', mail)
+
+        for app, reason in (('cmp\nBcc: other', 'no-running-container'), ('cmp', 'private API body')):
+            result, mail, _ = self.send('source-unavailable', app, reason)
+            self.assertEqual(result.returncode, 2)
+            self.assertIsNone(mail)
+
 
 if __name__ == '__main__':
     unittest.main()

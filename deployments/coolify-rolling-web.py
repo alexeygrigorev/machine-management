@@ -19,12 +19,17 @@ import urllib.request
 
 # Private release deployments force-recreate their source web container, which
 # is briefly absent or unhealthy while it migrates and boots. Within this window
-# the follower waits (public web retained, exit 0); a source that stays
-# unavailable longer is a failed release and alerts as before.
+# the follower waits (public web retained); a source that stays unavailable
+# longer sends one alert and stays open until observed recovery.
 SOURCE_UNAVAILABLE_GRACE_SECONDS = 900
-# An outage not observed for this long (the loop stopped early on another
-# app, or the source recovered between runs) starts a new window.
+# A gap in observations restarts the grace period for unalerted outages.
 SOURCE_UNAVAILABLE_EPISODE_GAP_SECONDS = 300
+
+CMP_RESOURCES = (
+    ('cmp-staging', 'services/avcfd5kwb7cj9r1tx4ygjs6v'),
+    ('cmp-dev', 'services/qjnpmney8j8ehfuqcmzpjtzt'),
+    ('cmp-production-rolling-web', 'applications/9gqubsq4lxubaxm27v1mtq9u'),
+)
 
 ASSET_TARGETS = {'rolling-healthcheck.py': '/opt/coolify-healthcheck.py',
                  'rolling-readiness.py': '/opt/rolling-readiness.py',
@@ -404,8 +409,10 @@ def source_state(config):
         if not re.fullmatch(r'[a-zA-Z0-9_.-]+', prefix):
             raise ValueError('Invalid source container prefix')
         ids = subprocess.check_output(ssh + ['sudo docker ps -q --filter name=' + shlex.quote(prefix)], text=True, timeout=30).split()
-        if not ids or not all(re.fullmatch('[a-f0-9]{12,64}', item) for item in ids):
+        if not ids:
             raise SourceUnavailable('No running source web container', reason='no-running-container')
+        if not all(re.fullmatch('[a-f0-9]{12,64}', item) for item in ids):
+            raise ValueError('Invalid source container ID')
         cmd = 'sudo docker inspect ' + ' '.join(ids)
     else:
         cmd = 'sudo docker inspect ' + shlex.quote('web-' + uuid)
@@ -418,7 +425,10 @@ def source_state(config):
         if result.stdout.strip() == '[]' and 'no such object' in result.stderr.lower():
             raise SourceUnavailable('No running source web container', reason='no-running-container')
         raise subprocess.CalledProcessError(result.returncode, 'docker inspect')
-    healthy = [c for c in json.loads(result.stdout) if c['State'].get('Health', {}).get('Status') == 'healthy']
+    running = [c for c in json.loads(result.stdout) if c['State']['Status'] == 'running']
+    if not running:
+        raise SourceUnavailable('No running source web container', reason='no-running-container')
+    healthy = [c for c in running if c['State'].get('Health', {}).get('Status') == 'healthy']
     if not healthy:
         raise SourceUnavailable('Source web is not healthy; keeping public application',
                                 reason='no-healthy-container')
@@ -625,7 +635,7 @@ def verify_host_assets(config):
 
 
 def load_unavailable_since(path):
-    """Return {app: {'since': first epoch, 'seen': last epoch}}; unreadable state starts fresh."""
+    """Load outage timestamps and preserve acknowledged notifications across polls."""
     if path is None:
         return {}
     try:
@@ -639,8 +649,14 @@ def load_unavailable_since(path):
     def number(value):
         return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
 
-    return {k: {'since': float(v['since']), 'seen': float(v['seen'])} for k, v in data.items()
-            if isinstance(k, str) and isinstance(v, dict) and number(v.get('since')) and number(v.get('seen'))}
+    entries = {}
+    for name, entry in data.items():
+        if not isinstance(entry, dict) or not number(entry.get('since')) or not number(entry.get('seen')):
+            continue
+        entries[name] = {'since': float(entry['since']), 'seen': float(entry['seen'])}
+        if entry.get('alerted') is True:
+            entries[name]['alerted'] = True
+    return entries
 
 
 def save_unavailable_since(path, since):
@@ -657,14 +673,43 @@ def save_unavailable_since(path, since):
         raise
 
 
+def notify_source(event, name, reason=None):
+    command = ['bash', str(Path(__file__).with_name('rolling-follower-failure.sh')), event, name]
+    if reason:
+        command.append(reason)
+    subprocess.run(command, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30)
+
+
+def check_cmp_maintenance(api, phase):
+    """Check all CMP resources through Coolify before a maintenance handoff."""
+    ready = True
+    for name, path in CMP_RESOURCES:
+        resource = api('GET', '/api/v1/' + path)
+        if resource.get('name') != name:
+            raise ValueError('CMP resource identity does not match the runbook')
+        healthy = resource.get('status') == 'running:healthy'
+        print(f'{name}: ' + ('running:healthy' if healthy else 'not running:healthy'), flush=True)
+        public = path.startswith('applications/')
+        if not healthy and (not public or phase == 'after-restore'):
+            ready = False
+    return 0 if ready else 1
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--config', required=True, type=Path)
     parser.add_argument('--apply', action='store_true')
     parser.add_argument('--state', type=Path,
                         help='Track first-unavailable times so a source replacement in progress is not a failure.')
+    parser.add_argument('--check-cmp-maintenance', choices=('stop', 'after-restore'),
+                        help='Read Coolify status for the three CMP resources and exit.')
     args = parser.parse_args()
     config = json.loads(args.config.read_text())
+    if args.check_cmp_maintenance:
+        if args.apply or args.state is not None:
+            parser.error('--check-cmp-maintenance cannot be combined with --apply or --state')
+        api = API(config['base'], Path(config['token_file']).read_text().strip())
+        return check_cmp_maintenance(api, args.check_cmp_maintenance)
     verify_control_plane(config)
     verify_host_assets(config)
     api = API(config['base'], Path(config['token_file']).read_text().strip())
@@ -673,16 +718,25 @@ def main():
         print(active + ': busy (another configured rollout is active)', flush=True)
         return 0
     failed = False
-    unavailable_since = load_unavailable_since(args.state)
-    tracked = dict(unavailable_since)
+    tracked = load_unavailable_since(args.state)
+    unavailable_since = dict(tracked)
     now = time.time()
     try:
         for app in followed_applications(config):
             name = app['name']
+            entry = unavailable_since.get(name)
             try:
                 app = {**app, 'asset_hashes': config['assets']}
                 result = reconcile(app, api, apply=args.apply)
-                unavailable_since.pop(name, None)
+                if entry and entry.get('alerted'):
+                    if args.apply:
+                        notify_source('source-recovered', name)
+                        unavailable_since.pop(name)
+                        save_unavailable_since(args.state, unavailable_since)
+                        tracked = dict(unavailable_since)
+                        print(name + ': source recovered; notice sent.', flush=True)
+                else:
+                    unavailable_since.pop(name, None)
                 print(name + ': ' + result, flush=True)
                 # Promote or mutate one public app per cron run. On the next run,
                 # a queued/in-progress deployment stops the remaining apps too.
@@ -691,21 +745,37 @@ def main():
             except SourceUnavailable as error:
                 # Raised before any promotion writes. A broken private release
                 # must not starve later independent applications.
-                entry = unavailable_since.get(name)
-                # New outage, a gap since it was last observed, or a clock that
-                # moved backwards: restart the window.
-                if (entry is None or entry['since'] > now or entry['seen'] > now
-                        or now - entry['seen'] > SOURCE_UNAVAILABLE_EPISODE_GAP_SECONDS):
-                    entry = {'since': now, 'seen': now}
+                alerted = bool(entry and entry.get('alerted'))
+                if not alerted and (entry is None or entry['since'] > now or entry['seen'] > now
+                                    or now - entry['seen'] > SOURCE_UNAVAILABLE_EPISODE_GAP_SECONDS):
+                    entry = {'since': now}
                 since = entry['since']
-                unavailable_since[name] = {'since': since, 'seen': now}
+                updated = {**(entry or {}), 'since': since, 'seen': now}
+                unavailable_since[name] = updated
+                diagnostic = failure_reason(error)
+                if alerted:
+                    print(name + ': unavailable (' + diagnostic + '; already alerted); current public container retained.', flush=True)
+                    continue
                 if args.state is not None and 0 <= now - since < SOURCE_UNAVAILABLE_GRACE_SECONDS:
-                    print(name + ': waiting (' + failure_reason(error) + '; source replacement in progress); current public container retained.', flush=True)
+                    print(name + ': waiting (' + diagnostic + '; source replacement in progress); current public container retained.', flush=True)
+                    continue
+                if args.state is not None and args.apply:
+                    try:
+                        notify_source('source-unavailable', name, error.reason)
+                    except (OSError, subprocess.SubprocessError) as notification_error:
+                        failed = True
+                        print(name + ': source alert failed (' + failure_reason(notification_error) + ').', file=sys.stderr, flush=True)
+                        continue
+                    updated['alerted'] = True
+                    save_unavailable_since(args.state, unavailable_since)
+                    tracked = dict(unavailable_since)
+                    print(name + ': unavailable (' + diagnostic + '; alert sent); current public container retained.', flush=True)
                     continue
                 failed = True
-                print(name + ': failed (' + failure_reason(error) + '); current public container retained.', file=sys.stderr, flush=True)
+                print(name + ': failed (' + diagnostic + '); current public container retained.', file=sys.stderr, flush=True)
             except Exception as error:
-                unavailable_since.pop(name, None)
+                if not (entry and entry.get('alerted')):
+                    unavailable_since.pop(name, None)
                 failed = True
                 print(name + ': failed (' + failure_reason(error) + '); current public container retained.', file=sys.stderr, flush=True)
                 # Other failures may follow a partial write, so stop on those.

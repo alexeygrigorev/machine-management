@@ -3,6 +3,7 @@ import base64
 import importlib.util
 import json
 import io
+import subprocess
 import tempfile
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
@@ -230,7 +231,7 @@ class RollingTests(unittest.TestCase):
 
     def test_timestamped_source_selects_latest_healthy_web(self):
         def container(created, health, image):
-            return {'Created': created, 'State': {'Health': {'Status': health}},
+            return {'Created': created, 'State': {'Status': 'running', 'Health': {'Status': health}},
                     'Config': {'Image': image, 'Env': ['SECRET=private'],
                                'Entrypoint': ['./entrypoint.sh'], 'Cmd': ['web']}}
         containers = [container('1', 'healthy', 'dtc-website:' + 'a' * 40),
@@ -248,7 +249,7 @@ class RollingTests(unittest.TestCase):
         self.app.update(build_pack='dockerfile', git_commit_sha='a' * 40)
         self.env.extend([{'key': 'ROLLING_ORIGINAL_ENTRYPOINT', 'value': ''},
                          {'key': 'ROLLING_ORIGINAL_COMMAND', 'value': '["web"]'}])
-        container = {'Created': '2', 'State': {'Health': {'Status': 'unhealthy'}},
+        container = {'Created': '2', 'State': {'Status': 'running', 'Health': {'Status': 'unhealthy'}},
                      'Config': {'Image': 'dtc-website:' + 'b' * 40,
                                 'Env': ['SECRET=private'], 'Cmd': ['web']}}
         with patch.object(rolling.subprocess, 'check_output', return_value='b' * 12), \
@@ -441,7 +442,7 @@ class RollingTests(unittest.TestCase):
             return original_reconcile(app, api, state, apply)
 
         grace = rolling.SOURCE_UNAVAILABLE_GRACE_SECONDS
-        with tempfile.TemporaryDirectory() as directory:
+        with tempfile.TemporaryDirectory() as directory, patch.object(rolling, 'notify_source') as notify:
             path = Path(directory) / 'source.json'
             result, stdout, stderr = self.run_with_state(config, path, reconcile, 1000.0)
             self.assertEqual(result, 0)
@@ -457,23 +458,86 @@ class RollingTests(unittest.TestCase):
                 result, stdout, _ = self.run_with_state(config, path, reconcile, 1000.0 + 60 * minute)
                 self.assertEqual(result, 0)
             self.assertEqual(json.loads(path.read_text())['aishl']['since'], 1000.0)
-            # A source that stays unavailable is a failed release and alerts.
+            # The first persistent observation alerts; repeated polls and
+            # gaps in observations leave that same outage open.
             result, stdout, stderr = self.run_with_state(config, path, reconcile, 1000.0 + grace)
-            self.assertEqual(result, 1)
-            self.assertIn('aishl: failed (SourceUnavailable;', stderr)
+            self.assertEqual(result, 0)
+            self.assertEqual(stderr, '')
+            self.assertIn('aishl: unavailable (SourceUnavailable;', stdout)
             self.assertIn('relay: in-sync', stdout)
+            notify.assert_called_once_with('source-unavailable', 'aishl', 'no-healthy-container')
+            for now in (1000.0 + grace + 60, 3000.0):
+                result, stdout, stderr = self.run_with_state(config, path, reconcile, now)
+                self.assertEqual((result, stderr), (0, ''))
+                self.assertIn('already alerted', stdout)
+            self.assertEqual(notify.call_count, 1)
+            # Another failure still fails the unit and leaves the outage open.
+            result, _, stderr = self.run_with_state(config, path, [ValueError('private')], 3060.0)
+            self.assertEqual(result, 1)
+            self.assertIn('aishl: failed (ValueError;', stderr)
+            self.assertTrue(json.loads(path.read_text())['aishl']['alerted'])
             self.assertEqual(self.writes, [])
             # Recovery promotes the new release and clears the tracked outage.
             unavailable = False
             image = 'ghcr.io/org/web:20261114-081533-abcdef0'
-            result, stdout, stderr = self.run_with_state(config, path, reconcile, 1000.0 + grace + 60)
-            self.assertEqual((result, stdout, stderr), (0, 'aishl: deployed\n', ''))
+            result, stdout, stderr = self.run_with_state(config, path, reconcile, 3120.0)
+            self.assertEqual((result, stdout, stderr),
+                             (0, 'aishl: source recovered; notice sent.\naishl: deployed\n', ''))
+            self.assertEqual(notify.call_count, 2)
+            notify.assert_called_with('source-recovered', 'aishl')
             self.assertEqual(json.loads(path.read_text()), {})
             # A later replacement gets a fresh window.
             unavailable = True
             result, stdout, _ = self.run_with_state(config, path, reconcile, 5000.0)
             self.assertEqual(result, 0)
             self.assertIn('aishl: waiting (', stdout)
+
+    def test_cmp_source_alert_retries_failed_delivery_and_rearms_after_recovery(self):
+        config = {'applications': [{**self.config, 'name': 'cmp'}],
+                  'assets': {}, 'base': 'local', 'token_file': 'private'}
+        unavailable = rolling.SourceUnavailable('private', reason='no-running-container')
+        grace = rolling.SOURCE_UNAVAILABLE_GRACE_SECONDS
+        with tempfile.TemporaryDirectory() as directory, patch.object(rolling, 'notify_source') as notify:
+            path = Path(directory) / 'source.json'
+            path.write_text(json.dumps({'cmp': {'since': 1000, 'seen': 1000 + grace - 60}}))
+            notify.side_effect = subprocess.CalledProcessError(1, 'mailer')
+            result, _, stderr = self.run_with_state(config, path, [unavailable], 1000 + grace)
+            self.assertEqual(result, 1)
+            self.assertIn('cmp: source alert failed', stderr)
+            self.assertNotIn('alerted', json.loads(path.read_text())['cmp'])
+            notify.side_effect = None
+            self.assertEqual(self.run_with_state(config, path, [unavailable], 1060 + grace)[0], 0)
+            notify.side_effect = subprocess.CalledProcessError(1, 'mailer')
+            self.assertEqual(self.run_with_state(config, path, ['in-sync'], 1120 + grace)[0], 1)
+            self.assertTrue(json.loads(path.read_text())['cmp']['alerted'])
+            notify.side_effect = None
+            self.assertEqual(self.run_with_state(config, path, ['in-sync'], 1180 + grace)[0], 0)
+            self.assertEqual(self.run_with_state(config, path, ['in-sync'], 1240 + grace)[0], 0)
+            self.assertEqual(notify.call_count, 4)
+            self.assertEqual(json.loads(path.read_text()), {})
+            path.write_text(json.dumps({'cmp': {'since': 2000, 'seen': 2000 + grace - 60}}))
+            self.assertEqual(self.run_with_state(config, path, [unavailable], 2000 + grace)[0], 0)
+            self.assertEqual(notify.call_count, 5)
+            notify.assert_called_with('source-unavailable', 'cmp', 'no-running-container')
+
+    def test_cmp_maintenance_guard_checks_every_resource_and_requires_private_health(self):
+        names = ('cmp-staging', 'cmp-dev', 'cmp-production-rolling-web')
+        paths = ('services/avcfd5kwb7cj9r1tx4ygjs6v', 'services/qjnpmney8j8ehfuqcmzpjtzt',
+                 'applications/9gqubsq4lxubaxm27v1mtq9u')
+        for phase in ('stop', 'after-restore'):
+            for stopped in (None, *names):
+                with self.subTest(phase=phase, stopped=stopped), redirect_stdout(io.StringIO()):
+                    resources = {f'/api/v1/{path}': {'name': name, 'status': (
+                        'exited' if name == stopped else 'running:healthy')}
+                        for name, path in zip(names, paths)}
+
+                    def get(method, path):
+                        self.assertEqual(method, 'GET')
+                        return resources.pop(path)
+
+                    allowed = stopped is None or (phase == 'stop' and stopped == names[-1])
+                    self.assertEqual(rolling.check_cmp_maintenance(get, phase), int(not allowed))
+                    self.assertFalse(resources)
 
     def test_source_grace_state_is_robust_and_other_failures_still_alert(self):
         config = {'applications': [{'name': 'aishl', 'app_uuid': 'native'}, {'name': 'relay', 'app_uuid': 'native'}],
@@ -524,6 +588,12 @@ class RollingTests(unittest.TestCase):
             with self.assertRaises(rolling.subprocess.CalledProcessError) as raised:
                 rolling.source_state(config)
         self.assertNotIn('private detail', str(raised.exception))
+        stopped = SimpleNamespace(returncode=0, stderr='', stdout=json.dumps([
+            {'State': {'Status': 'exited', 'Health': {'Status': 'healthy'}}}]))
+        with patch.object(rolling.subprocess, 'run', return_value=stopped):
+            with self.assertRaises(rolling.SourceUnavailable) as raised:
+                rolling.source_state(config)
+        self.assertEqual(raised.exception.reason, 'no-running-container')
         self.assertEqual(self.writes, [])
 
     def test_source_reason_rejects_arbitrary_diagnostic_values(self):
