@@ -180,6 +180,7 @@ remove_path() {
   if is_open "$path"; then record "$path" "$bytes" "$reason (open; skipped)" SKIPPED; return; fi
   if [[ "$MODE" == dry-run ]]; then record "$path" "$bytes" "$reason" WOULD_REMOVE; return; fi
   record "$path" "$bytes" "$reason; removal starting" REMOVE_PENDING
+  chmod -R u+w -- "$path" 2>/dev/null || true
   if ! rm -rf --one-file-system -- "$path"; then
     record "$path" "$bytes" "$reason; removal command failed" REMOVE_FAILED
     return 1
@@ -438,15 +439,24 @@ done
 
 # Report the newest-three retention candidates for review. AC3 protects current
 # RDS dumps from automatic deletion; cleanup requires Alexey's explicit OK.
-if [[ -d /tmp/rds-export ]]; then
-  for app in /tmp/rds-export/*; do
+# Canonical copy lives on the Storage Box (~/prod -> ~/storagebox/prod).
+# /tmp/rds-export is a symlink there on RMTHZ; still scan it if it is a distinct tree.
+rds_export_roots=()
+if [[ -d "$HOME/prod/rds-export" ]]; then
+  rds_export_roots+=("$HOME/prod/rds-export")
+fi
+if [[ -d /tmp/rds-export ]] && ! [[ /tmp/rds-export -ef "$HOME/prod/rds-export" ]]; then
+  rds_export_roots+=("/tmp/rds-export")
+fi
+for rds_root in "${rds_export_roots[@]}"; do
+  for app in "$rds_root"/*; do
     [[ -d "$app" ]] || { [[ -e "$app" ]] && record "$app" "$(size_bytes "$app")" "unknown export layout; report only" REVIEW; continue; }
     mapfile -t exports < <(find "$app" -mindepth 1 -maxdepth 1 -type f -printf '%T@\t%p\n' | sort -rn | cut -f2-)
     for ((i=3; i<${#exports[@]}; i++)); do
       record "${exports[$i]}" "$(size_bytes "${exports[$i]}")" "rds export exceeds newest 3 for $(basename "$app"); needs Alexey's OK" NEEDS_OK
     done
   done
-fi
+done
 
 # Protected data classes are inventory-only and require Alexey's explicit OK.
 protected_paths=("$HOME/.codex" "$HOME/.zcodex" "$HOME/.zodex" "$HOME/.godex" "$HOME/.claude" "$HOME/.gemini" "$HOME/.opencode" "$HOME/.config/opencode" "$HOME/.local/share/opencode" "$HOME/prod" "$HOME"/git/*placement-recovery* "$HOME"/git/*backup* /tmp/rds-export)
