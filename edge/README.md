@@ -215,3 +215,44 @@ Do NOT `docker compose up -d traefik` on a live proxy outside Alexey's
 maintenance window — the recreate itself drops attachments until the compose
 patch lands, and the shared proxy serves prod. Prove recreate-safety on a
 throwaway replica (see the intake report), never on the live proxy.
+
+## GitHub IPv4 egress (2026-12-12 ghcr pull failures)
+
+Contabo IPv6 egress to GitHub broke: `curl -6 https://ghcr.io/v2/` fails
+instantly and `docker pull` from GHCR dies mid-layer with
+`read tcp ... connection reset by peer` over IPv6 (`2606:50c0:800x::154`,
+i.e. `pkg-containers.githubusercontent.com`). Docker prefers IPv6, so
+Coolify image pulls stalled/failed — staging deploys ended `failed` in
+`pull_docker_compose_images` (website-staging `ybjrdaxkfxf`, `bhqjoaiblpk`,
+`2at317zavv`, `6mp6guhrvq`, `yabvsaq9qmp`; prod rolling-web `t8mqwgndugum`
+failed the same way) or blew the 240 s dev health-convergence window.
+GitHub is dual-stack, so rejecting its IPv6 ranges forces instant IPv4
+fallback (REJECT, not DROP, so clients fail over without timeouts).
+
+Versioned fix (this repo):
+
+- `edge/ghcr-ipv4-egress.sh` — idempotent on-host ensure of
+  `OUTPUT -d 2606:50c0::/32` and `-d 2a0a:a440::/29`
+  `REJECT --reject-with icmp6-adm-prohibited` (ranges from
+  `api.github.com/meta`), plus `check`; snapshot
+  `/etc/ghcr-ipv4-egress-rules.v6` for audit. Never flushes OUTPUT.
+- `edge/ghcr-ipv4-egress.service` — boot restore after `ufw.service`
+  (reboot or `ufw reload` would otherwise drop the rules).
+- `edge/install-ghcr-ipv4-egress.sh` — operator installer + live verify
+  (v6 fails fast, v4 answers).
+
+```bash
+./edge/install-ghcr-ipv4-egress.sh contabo-a
+./edge/install-ghcr-ipv4-egress.sh contabo-b   # pulls Relay/AISL images too
+./edge/tests/test-ghcr-ipv4-egress.sh
+```
+
+Egress-only: no app restarts, no DNS/traffic changes. A `docker pull` from
+GHCR must complete over IPv4 afterwards (website image pulled in ~72 s on
+contabo-a right after the runtime rule).
+
+Rollback (per host, one ssh command):
+
+```bash
+ssh <host> 'sudo ip6tables -D OUTPUT -d 2606:50c0::/32 -j REJECT --reject-with icmp6-adm-prohibited; sudo ip6tables -D OUTPUT -d 2a0a:a440::/29 -j REJECT --reject-with icmp6-adm-prohibited; sudo systemctl disable --now ghcr-ipv4-egress.service'
+```

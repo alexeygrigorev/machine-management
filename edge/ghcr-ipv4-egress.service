@@ -1,0 +1,12 @@
+[Unit]
+Description=Force IPv4 egress to GitHub networks (ghcr pulls, t-20261212)
+After=ufw.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/ghcr-ipv4-egress.sh restore
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target
