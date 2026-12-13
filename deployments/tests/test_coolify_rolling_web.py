@@ -617,6 +617,61 @@ class RollingTests(unittest.TestCase):
             overlap.assert_not_called()
         self.assertEqual(self.writes, [('POST', '/api/v1/deploy?uuid=native', None)])
 
+    def test_stopped_cmp_recovers_pinned_release_without_source(self):
+        config = {**self.config, 'recover_stopped': True,
+                  'stopped_recovery_image_tag': self.app['docker_registry_image_tag']}
+        tag = config['stopped_recovery_image_tag']
+        self.env += [
+            {'key': key, 'value': value, 'is_preview': False, 'is_runtime': True}
+            for key, value in {'VERSION': tag, 'CMP_RUN_MIGRATIONS': '0',
+                               'CMP_EMBEDDED_SCORING_WORKER': '0'}.items()
+        ]
+        unavailable = rolling.SourceUnavailable('source absent', reason='no-running-container')
+        with patch.object(rolling, 'public_backend_exists', return_value=False) as backend:
+            def source(config):
+                raise unavailable
+
+            self.assertEqual(rolling.reconcile(config, self.call, source), 'pinned-recovery-planned')
+            self.assertEqual(self.writes, [])
+            self.assertEqual(rolling.reconcile(config, self.call, source, True), 'pinned-recovery-deployed')
+            self.assertEqual(self.writes, [('POST', '/api/v1/deploy?uuid=native', None)])
+            self.writes.clear()
+
+            recovery_only = {**config, 'follow': False}
+            self.assertEqual(rolling.followed_applications({'applications': [recovery_only]}),
+                             [recovery_only])
+            with patch.object(rolling, 'source_state') as promotion_source:
+                self.assertEqual(rolling.reconcile(recovery_only, self.call, promotion_source, True),
+                                 'pinned-recovery-deployed')
+                promotion_source.assert_not_called()
+            self.assertEqual(self.writes, [('POST', '/api/v1/deploy?uuid=native', None)])
+            self.writes.clear()
+
+            for reason in ('no-healthy-container', None):
+                unavailable.reason = reason
+                with self.assertRaises(rolling.SourceUnavailable):
+                    rolling.reconcile(config, self.call, source, True)
+            unavailable.reason = 'no-running-container'
+            backend.return_value = True
+            with self.assertRaises(rolling.SourceUnavailable):
+                rolling.reconcile(config, self.call, source, True)
+            backend.return_value = False
+
+            self.deployments = [{'status': 'in_progress'}]
+            self.assertEqual(rolling.reconcile(config, self.call, source, True), 'busy')
+            self.deployments = [{'status': 'failed'}]
+            with self.assertRaises(rolling.SourceUnavailable):
+                rolling.reconcile(config, self.call, source, True)
+            self.deployments = [{'status': 'finished'}]
+            self.env[-1]['value'] = '1'
+            with self.assertRaises(rolling.SourceUnavailable):
+                rolling.reconcile(config, self.call, source, True)
+            self.env[-1]['value'] = '0'
+            self.app['docker_registry_image_tag'] = '20261110-120000-abcdef0'
+            with self.assertRaises(rolling.SourceUnavailable):
+                rolling.reconcile(config, self.call, source, True)
+            self.assertEqual(self.writes, [])
+
     def test_stopped_app_without_opt_in_is_left_stopped(self):
         with patch.object(rolling, 'public_backend_exists') as backend:
             self.assertEqual(rolling.reconcile(self.config, self.call, self.state, True), 'in-sync')

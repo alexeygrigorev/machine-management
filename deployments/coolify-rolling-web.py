@@ -498,8 +498,52 @@ def verify_routing_overlap(config, desired_labels):
             raise ValueError('Routing configuration conflicts with live replica; separate namespace migration required')
 
 
+def recover_pinned_release(config, call, apply):
+    """Restart a known public release when its private source has disappeared."""
+    tag = config.get('stopped_recovery_image_tag', '')
+    if not config.get('recover_stopped') or not re.fullmatch(source_image_tag_pattern(config), tag):
+        return None
+
+    uuid = config['app_uuid']
+    app_path = '/api/v1/applications/' + uuid
+    if public_backend_exists(config):
+        return None
+    queues = call('GET', '/api/v1/deployments/applications/' + uuid)
+    deployments = queues.get('deployments', []) if isinstance(queues, dict) else queues
+    if any(d.get('status') in ('queued', 'in_progress') for d in deployments):
+        return 'busy'
+    if not deployments or deployments[0].get('status') != 'finished':
+        return None
+
+    app = call('GET', app_path)
+    if (app.get('docker_registry_image_name') != config['image']
+            or app.get('docker_registry_image_tag') != tag):
+        return None
+    rolling_guard(app)
+    if config.get('asset_hashes'):
+        verify_asset_bindings(config, call, app_path)
+    env = {e['key']: e.get('value') for e in call('GET', app_path + '/envs')
+           if not e.get('is_preview') and e.get('is_runtime', True)}
+    if (env.get('VERSION'), env.get('CMP_RUN_MIGRATIONS'),
+            env.get('CMP_EMBEDDED_SCORING_WORKER')) != (tag, '0', '0'):
+        return None
+    if not apply:
+        return 'pinned-recovery-planned'
+    call('POST', '/api/v1/deploy?uuid=' + uuid)
+    return 'pinned-recovery-deployed'
+
+
 def reconcile(config, call, state=source_state, apply=False):
-    image, env = state(config)
+    if config.get('follow') is False:
+        return recover_pinned_release(config, call, apply) or 'pinned-recovery-idle'
+    try:
+        image, env = state(config)
+    except SourceUnavailable as error:
+        if error.reason == 'no-running-container':
+            recovery = recover_pinned_release(config, call, apply)
+            if recovery:
+                return recovery
+        raise
     git_mode = config.get('rollout_mode') == 'git-commit'
     tag_pattern = source_image_tag_pattern(config)
     if not re.fullmatch(re.escape(config['image']) + ':' + tag_pattern, image):
@@ -593,9 +637,11 @@ def followed_applications(config):
     ``"follow": false`` keeps an application in the manifest (the drain and
     web-asset installers still read it) while another owner releases it: the
     DTC website promotes from its own workflow every 30 minutes, migrating
-    replica first (DataTalksClub/website intake 0f5c8c4d).
+    replica first (DataTalksClub/website intake 0f5c8c4d). An explicit pinned
+    recovery tag keeps only stopped-backend recovery active.
     """
-    return [app for app in config['applications'] if app.get('follow', True) is not False]
+    return [app for app in config['applications']
+            if app.get('follow') is not False or app.get('stopped_recovery_image_tag')]
 
 
 def active_rollout(config, call):
@@ -743,6 +789,9 @@ def main():
             try:
                 app = {**app, 'asset_hashes': config['assets']}
                 result = reconcile(app, api, apply=args.apply)
+                if result in ('pinned-recovery-planned', 'pinned-recovery-deployed'):
+                    print(name + ': ' + result + ' (private release source unavailable).', flush=True)
+                    break
                 if entry and entry.get('alerted'):
                     if args.apply:
                         notify_source('source-recovered', name)

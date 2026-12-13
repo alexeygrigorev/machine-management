@@ -105,6 +105,17 @@ Each minute the follower:
    requests a native deployment from the healthy private release even when
    the image and last successful deployment still match. An authorized CMP
    public maintenance stop requires pausing the follower first.
+   If the private source has no running container, the follower may recover
+   the stopped CMP public application by redeploying its approved
+   `stopped_recovery_image_tag` from the saved Coolify application. The saved
+   registry image, tag and runtime `VERSION` must match, the last deployment
+   must have finished, and migrations and embedded scoring must both be
+   disabled. The follower checks the rolling settings and helper bindings
+   and requests only the native deployment. A running public container,
+   different pin, or failed last deployment blocks this recovery. The private
+   source alert stays active until the source returns. With `follow: false`
+   and an explicit recovery tag, only pinned recovery is enabled. For an
+   authorized stop, pause the timer or remove the recovery tag first.
 5. Copies runtime environment changes as literal values through the Coolify
    API, without printing them or deleting any secret.
 6. Updates the native image and requests one normal native deployment.
