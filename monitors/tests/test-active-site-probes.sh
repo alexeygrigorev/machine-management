@@ -1,7 +1,5 @@
 #!/usr/bin/env bash
-# Regression test: intake f5d8e22b AC2 requires page-level CMP TTFB/total
-# measurements in both monitor scripts. Separate health checks still use
-# /api/health/ and must keep their status/body verification.
+# Keep active site probes while retiring the old courses hosts.
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -17,8 +15,6 @@ pass() { PASS=$((PASS+1)); echo "PASS: $1"; }
 fail() { FAILN=$((FAILN+1)); echo "FAIL: $1"; }
 
 required_probes=(
-  'cmp_home=https://courses.datatalks.club/::cmp'
-  'cmp_course=https://courses.datatalks.club/ml-zoomcamp-2026/::cmp'
   'aisl_home=https://aishippinglabs.com/::aisl'
   'aisl_content=https://aishippinglabs.com/blog/what-does-an-ai-engineer-do::aisl'
   'relay_health=https://relay.datatalks.club/health/::relay'
@@ -48,30 +44,17 @@ for f in "$HEALTH_ENV_EXAMPLE" "$DEADMAN_ENV_EXAMPLE"; do
   done
 done
 
-# The CMP health check is separate from latency page probes.
-if grep -qF 'courses_api=https://courses.datatalks.club/api/health/::"status":"ok"' "$HEALTH_ENV_EXAMPLE"; then
-  pass "healthcheck env.example keeps the CMP health content check"
-else
-  fail "healthcheck env.example lost the CMP health content check"
-fi
-if grep -Eq '^APP_URLS=.*cmp=https://<cmp-host>/api/health/' "$HEALTH_ENV_EXAMPLE"; then
-  pass "healthcheck env.example APP_URLS cmp target is /api/health/"
-else
-  fail "healthcheck env.example APP_URLS cmp target is not /api/health/"
-fi
-
-# Outage alerting preserved: the deadman still externally verifies the
-# health endpoint with its body marker (marker itself is escaped in the
-# script default, so match the URL part only).
-if grep -qF 'courses_api=https://courses.datatalks.club/api/health/' "$DEADMAN"; then
-  pass "deadman DEADMAN_URLS still verifies /api/health/ with body marker"
-else
-  fail "deadman DEADMAN_URLS lost the CMP health probe"
-fi
+for f in "$HEALTHCHECK" "$DEADMAN" "$HEALTH_ENV_EXAMPLE" "$DEADMAN_ENV_EXAMPLE"; do
+  if grep -Eq 'https?://(dev\.)?courses\.datatalks\.club' "$f"; then
+    fail "$(basename "$f") includes a retired courses probe"
+  else
+    pass "$(basename "$f") excludes the retired courses hosts"
+  fi
+done
 
 if [[ "$FAILN" -eq 0 ]]; then
-  echo "PASS: monitors include the AC2 page probes ($PASS checks)"
+  echo "PASS: monitors include active page probes ($PASS checks)"
   exit 0
 fi
-echo "FAIL: $FAILN AC2 latency-probe check(s) failed ($PASS passed)"
+echo "FAIL: $FAILN latency-probe check(s) failed ($PASS passed)"
 exit 1

@@ -506,9 +506,9 @@ else
   fail "D28c codes transport -- $out"
 fi
 
-# ---- D29: compiled-in 9-app defaults (t4280u GAP-07) ----
+# ---- D29: compiled-in 8-app defaults (t4280u GAP-07) ----
 D29=1
-for probe in 'courses_api=' 'website_ready=' 'relay_health=' 'aishl_ping=' \
+for probe in 'website_ready=' 'relay_health=' 'aishl_ping=' \
     'hub_health=https://hub.dtcdev.click/health' \
     'dataops_health=https://ops.dtcdev.click/api/health' \
     'dapier_health=https://dapier.dtcdev.click/health' \
@@ -520,9 +520,9 @@ grep -qF 'dapier_home=https://dapier.dtcdev.click/health::dapier' "$SCRIPT" || {
 grep -qF 'hub_home=https://hub.dtcdev.click/health::hub' "$SCRIPT" || { D29=0; echo "LATENCY hub not on /health"; }
 grep -qF 'ops_home=https://ops.dtcdev.click/api/health::ops' "$SCRIPT" || { D29=0; echo "LATENCY ops not on /api/health"; }
 if [[ "$D29" -eq 1 ]]; then
-  pass "D29 defaults cover all 9 apps with health-endpoint latency probes"
+  pass "D29 defaults cover all 8 apps with health-endpoint latency probes"
 else
-  fail "D29 9-app defaults"
+  fail "D29 8-app defaults"
 fi
 
 echo "---- $PASS passed, $FAILN failed ----"

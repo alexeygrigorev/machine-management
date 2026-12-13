@@ -271,3 +271,11 @@ Rollback (per host, one ssh command):
 ```bash
 ssh <host> 'sudo ip6tables -D OUTPUT -d 2606:50c0::/32 -j REJECT --reject-with icmp6-adm-prohibited; sudo ip6tables -D OUTPUT -d 2a0a:a440::/29 -j REJECT --reject-with icmp6-adm-prohibited; sudo systemctl disable --now ghcr-ipv4-egress.service'
 ```
+
+## Retired courses hosts
+
+On contabo-a, install `traefik/retired-cmp-unmatched.yml` in
+`/data/coolify/proxy/dynamic/` using the file provider's hot reload. Its HTTPS
+router has priority above Coolify's `catchall@file` and below the courses
+redirect and app routers. Unmatched requests retain the 503 response and
+appear under `retired-cmp-unmatched@file`, which is excluded from F4 paging.

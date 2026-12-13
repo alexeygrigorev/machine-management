@@ -1,0 +1,14 @@
+# Let the course redirects and any still-running CMP routers take precedence.
+# Isolate fallback 503s from catchall@file, whose metric has no request-host label.
+http:
+  routers:
+    retired-cmp-unmatched:
+      entryPoints: [https]
+      rule: 'Host(`courses.datatalks.club`) || Host(`dev.courses.datatalks.club`)'
+      priority: -900
+      service: retired-cmp-unmatched
+      tls: {}
+  services:
+    retired-cmp-unmatched:
+      loadBalancer:
+        servers: []

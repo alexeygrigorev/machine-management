@@ -322,7 +322,10 @@ class RollingTests(unittest.TestCase):
         follow = {app['name']: app.get('follow', True) for app in manifest['applications']}
         self.assertIs(follow['website'], False)
         self.assertIs(follow['website-b'], False)
-        self.assertTrue(all(follow[name] for name in follow if not name.startswith('website')))
+        self.assertIs(follow['cmp'], False)
+        followed = {app['name'] for app in rolling.followed_applications(manifest)}
+        self.assertNotIn('cmp', followed)
+        self.assertEqual(followed, {name for name in follow if name not in {'cmp', 'website', 'website-b'}})
 
     def test_cmp_restarting_source_blocks_writes_until_healthy(self):
         config = {**self.config, 'ssh_host': 'node'}

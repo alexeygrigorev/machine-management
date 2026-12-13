@@ -100,13 +100,18 @@ Each minute the follower:
 3. Verifies the control-plane drain-hook checksum and refuses native settings
    that prevent health-gated rolling replacement.
 4. Skips queued/running deployments and makes no writes when already in sync.
-   CMP opts in to `recover_stopped`. The follower checks Docker for running
+   CMP is retired from automatic releases and recovery. Its manifest entry uses
+   `follow: false` with no recovery tag so the shared follower timer can keep
+   running. The CMP release poller is disabled and the Created-container watchdog
+   on contabo-a skips `ghcr.io/datatalksclub/course-management-platform:*` images.
+   A retired CMP container uses Docker restart policy `no`.
+
+   For an app that opts in to `recover_stopped`, the follower checks Docker for running
    production containers of the public Application. If none exist, it
    requests a native deployment from the healthy private release even when
-   the image and last successful deployment still match. An authorized CMP
-   public maintenance stop requires pausing the follower first.
+   the image and last successful deployment still match.
    If the private source has no running container, the follower may recover
-   the stopped CMP public application by redeploying its approved
+   the stopped public application by redeploying its approved
    `stopped_recovery_image_tag` from the saved Coolify application. The saved
    registry image, tag and runtime `VERSION` must match, the last deployment
    must have finished, and migrations and embedded scoring must both be

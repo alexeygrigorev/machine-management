@@ -177,7 +177,7 @@ HTTP_RESET_RETRY_SLEEP_SEC="${HTTP_RESET_RETRY_SLEEP_SEC:-5}"
 # Split is on the FIRST '=' (name|rest) then the FIRST '::' (url|marker):
 # names/URLs must not contain '::' (no IPv6 literals), markers must not
 # contain spaces or '::'. Example:
-#   CONTENT_CHECKS="courses_api=https://courses.datatalks.club/api/health/::\"status\":\"ok\""
+#   CONTENT_CHECKS='website_ready=https://datatalks.club/health/ready::"status":"ready"'
 CONTENT_CHECKS="${CONTENT_CHECKS:-}"
 
 ALERT_TO="${ALERT_TO:-dev@dtcdev.click}"
@@ -306,16 +306,16 @@ SKIP_PUBLIC_HTTP_CHECKS="${SKIP_PUBLIC_HTTP_CHECKS:-0}"
 
 # --- latency probes (f5d8e22b: TTFB + total per URL into VictoriaMetrics) ---
 # Space-separated name=url::service triples. Probe list covers AC2:
-# CMP home + one course page, AISHL home + one content page, Relay /health,
+# AISHL home + one content page, Relay /health,
 # website home + /events/past, plus the 3 AWS-hosted services for AC1
 # (hub/ops/dapier never pass through the Contabo Traefik proxies, so probes
 # are their only per-service latency source). Hub/ops/dapier targets are
 # health endpoints (cheap and meaningful; the old bare "/" pages returned 200
 # while saying nothing about API health). Service label groups PromQL p95
-# per service (cmp, aisl, relay, website, hub, ops, dapier). TTFB/total
+# per service (aisl, relay, website, hub, ops, dapier). TTFB/total
 # recorded even on HTTP 4xx/5xx (status label preserves the code); curl
 # transport failures record -1. Health endpoint checks remain separate.
-LATENCY_PROBES="${LATENCY_PROBES-cmp_home=https://courses.datatalks.club/::cmp cmp_course=https://courses.datatalks.club/ml-zoomcamp-2026/::cmp aisl_home=https://aishippinglabs.com/::aisl aisl_content=https://aishippinglabs.com/blog/what-does-an-ai-engineer-do::aisl relay_health=https://relay.datatalks.club/health/::relay website_home=https://datatalks.club/::website website_events_past=https://datatalks.club/events/past::website hub_home=https://hub.dtcdev.click/health::hub ops_home=https://ops.dtcdev.click/api/health::ops dapier_home=https://dapier.dtcdev.click/health::dapier}"
+LATENCY_PROBES="${LATENCY_PROBES-aisl_home=https://aishippinglabs.com/::aisl aisl_content=https://aishippinglabs.com/blog/what-does-an-ai-engineer-do::aisl relay_health=https://relay.datatalks.club/health/::relay website_home=https://datatalks.club/::website website_events_past=https://datatalks.club/events/past::website hub_home=https://hub.dtcdev.click/health::hub ops_home=https://ops.dtcdev.click/api/health::ops dapier_home=https://dapier.dtcdev.click/health::dapier}"
 LATENCY_PUSH_ENABLED="${LATENCY_PUSH_ENABLED:-1}"
 # Contabo hosts reach VM over WireGuard; Hetzner deadman overrides via SSH.
 LATENCY_PUSH_URL="${LATENCY_PUSH_URL:-http://10.100.0.1:8429/api/v1/import/prometheus}"
@@ -1194,10 +1194,14 @@ check_created_containers() {
   fi
   # shellcheck disable=SC2086
   ids="$(docker ps -a --filter status=created --format '{{.ID}}' 2>/dev/null || true)"
-  local stale="" id created epoch age now details
+  local stale="" id created epoch age now details image
   now="$(date +%s)"
   # shellcheck disable=SC2086
   for id in $ids; do
+    image="$(docker inspect -f '{{.Config.Image}}' "$id" 2>/dev/null || true)"
+    case "$image" in
+      *ghcr.io/datatalksclub/course-management-platform:*) continue ;;
+    esac
     created="$(docker inspect -f '{{.Created}}' "$id" 2>/dev/null || true)"
     epoch="$(date -d "$created" +%s 2>/dev/null || echo 0)"
     age=$(( now - epoch ))
