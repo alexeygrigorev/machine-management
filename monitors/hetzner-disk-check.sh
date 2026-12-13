@@ -192,13 +192,8 @@ deliver_alert() {
     local fallback_body="${body}
 
 [DELIVERY WARNING] Primary Relay delivery failed (${relay_err}); delivered via msmtp fallback."
-    if msmtp_err="$({
-      echo "From: ${ALERT_FROM_NAME} <${ALERT_FROM}>"
-      echo "To: ${to_header}"
-      echo "Subject: ${subject}"
-      echo ""
-      printf '%s\n' "$fallback_body"
-    } | "$ALERT_MSMTP_BIN" "${msmtp_args[@]}" -- "${to_args[@]}" 2>&1)"; then
+    if msmtp_err="$(relay_build_html_mime "${ALERT_FROM_NAME} <${ALERT_FROM}>" "$to_header" "$subject" "$fallback_body" \
+      | "$ALERT_MSMTP_BIN" "${msmtp_args[@]}" -- "${to_args[@]}" 2>&1)"; then
       DELIVERED_VIA="msmtp"
       return 0
     fi

@@ -240,10 +240,8 @@ direct_ses_send() {
   [[ -n "${ALERT_MSMTP_ACCOUNT:-}" ]] && msmtp_args+=("-a" "$ALERT_MSMTP_ACCOUNT")
   [[ -n "$envelope_from" ]] && msmtp_args+=("-f" "$envelope_from")
   if command -v msmtp >/dev/null 2>&1; then
-    if {
-      printf 'From: %s\nTo: %s\nSubject: %s\n\n' "$from_header" "$to_header" "$subject"
-      printf '%s\n' "$body"
-    } | msmtp "${msmtp_args[@]}" -- "${to_args[@]}" 2>/dev/null; then
+    if relay_build_html_mime "$from_header" "$to_header" "$subject" "$body" \
+      | msmtp "${msmtp_args[@]}" -- "${to_args[@]}" 2>/dev/null; then
       DIRECT_SES_TRANSPORT=msmtp
       return 0
     fi
@@ -254,10 +252,8 @@ direct_ses_send() {
       [[ -n "${ALERT_MSMTP_ACCOUNT:-}" ]] && sendmail_args+=("-a" "$ALERT_MSMTP_ACCOUNT")
     fi
     [[ -n "$envelope_from" ]] && sendmail_args+=("-f" "$envelope_from")
-    if {
-      printf 'From: %s\nTo: %s\nSubject: %s\n\n' "$from_header" "$to_header" "$subject"
-      printf '%s\n' "$body"
-    } | sendmail "${sendmail_args[@]}" 2>/dev/null; then
+    if relay_build_html_mime "$from_header" "$to_header" "$subject" "$body" \
+      | sendmail "${sendmail_args[@]}" 2>/dev/null; then
       DIRECT_SES_TRANSPORT=sendmail
       return 0
     fi

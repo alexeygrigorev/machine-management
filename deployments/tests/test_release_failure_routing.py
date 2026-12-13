@@ -61,6 +61,8 @@ class FailureRoutingTests(unittest.TestCase):
         result, mail, ssh_args = self.send()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn('Subject: [infra] production release follower failed\n', mail)
+        self.assertIn('Content-Type: multipart/alternative', mail)
+        self.assertIn('<p>The production release follower failed.', mail)
         self.assertIn('journalctl --user -u coolify-rolling-web.service', mail)
         self.assertIn('contabo-a sudo msmtp -a alerts dev@dtcdev.click', ssh_args)
 

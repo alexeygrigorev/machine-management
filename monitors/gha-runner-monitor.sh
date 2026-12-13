@@ -129,13 +129,8 @@ deliver_mail() {
     local msmtp_args=()
     [[ -n "${ALERT_MSMTP_ACCOUNT:-}" ]] && msmtp_args+=("-a" "$ALERT_MSMTP_ACCOUNT")
     [[ -n "${ALERT_FROM:-}" ]] && msmtp_args+=("-f" "$ALERT_FROM")
-    if {
-      echo "From: ${ALERT_FROM_NAME} <${ALERT_FROM}>"
-      echo "To: ${to_header}"
-      echo "Subject: ${subject}"
-      echo ""
-      printf '%s\n' "$body"
-    } | msmtp "${msmtp_args[@]}" -- "${to_args[@]}" 2>/dev/null; then
+    if relay_build_html_mime "${ALERT_FROM_NAME} <${ALERT_FROM}>" "$to_header" "$subject" "$body" \
+      | msmtp "${msmtp_args[@]}" -- "${to_args[@]}" 2>/dev/null; then
       echo "msmtp"
       return 0
     fi

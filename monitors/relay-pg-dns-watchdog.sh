@@ -304,15 +304,44 @@ send_alert() {
   fi
 
   local sent="no"
+  build_watchdog_mime() {
+    local py
+    py="$(command -v python3 2>/dev/null || echo /usr/bin/python3)"
+    "$py" - "$from_header" "$to_header" "$full_subject" "$body" "$prio_headers" <<'PY'
+import html, re, sys
+from email import policy
+from email.message import EmailMessage
+from_h, to_h, subj, body, extra = sys.argv[1:6]
+url_re = re.compile(r'https?://[^\s<>"]+')
+def linkify(line):
+    out, pos = [], 0
+    for m in url_re.finditer(line):
+        if m.start() > pos: out.append(html.escape(line[pos:m.start()], quote=False))
+        u, tr = m.group(0), ""
+        while u and u[-1] in ".,;:!?)":
+            if u[-1] == ")" and u.count("(") >= u.count(")"): break
+            tr, u = u[-1] + tr, u[:-1]
+        if u: out.append(f'<a href="{html.escape(u, quote=True)}">{html.escape(u, quote=False)}</a>')
+        if tr: out.append(html.escape(tr, quote=False))
+        pos = m.end()
+    if pos < len(line): out.append(html.escape(line[pos:], quote=False))
+    return "".join(out)
+norm = (body or "").replace("\r\n", "\n").replace("\r", "\n").strip("\n")
+paras = re.split(r"\n[ \t]*\n+", norm) if norm.strip() else [""]
+html_body = "\n".join("<p>" + "<br>".join(linkify(l) for l in p.split("\n")) + "</p>" for p in paras)
+msg = EmailMessage(policy=policy.default.clone(max_line_length=0))
+msg["From"], msg["To"], msg["Subject"] = from_h, to_h, subj
+for line in (extra or "").splitlines():
+    if ":" in line:
+        k, v = line.split(":", 1)
+        msg[k.strip()] = v.strip()
+msg.set_content(body, cte="8bit")
+msg.add_alternative(html_body, subtype="html", cte="8bit")
+sys.stdout.write(msg.as_string())
+PY
+  }
   if command -v msmtp >/dev/null 2>&1; then
-    if {
-      echo "From: ${from_header}"
-      echo "To: ${to_header}"
-      echo "Subject: ${full_subject}"
-      printf '%s' "$prio_headers"
-      echo ""
-      printf '%s\n' "$body"
-    } | msmtp "${msmtp_args[@]}" -- "${to_args[@]}" 2>/dev/null; then sent="msmtp"; fi
+    if build_watchdog_mime | msmtp "${msmtp_args[@]}" -- "${to_args[@]}" 2>/dev/null; then sent="msmtp"; fi
   elif command -v sendmail >/dev/null 2>&1; then
     local sendmail_args=("-t")
     local sendmail_bin
@@ -321,14 +350,7 @@ send_alert() {
       [[ -n "${ALERT_MSMTP_ACCOUNT:-}" ]] && sendmail_args+=("-a" "$ALERT_MSMTP_ACCOUNT")
     fi
     [[ -n "$envelope_from" ]] && sendmail_args+=("-f" "$envelope_from")
-    if {
-      echo "From: ${from_header}"
-      echo "To: ${to_header}"
-      echo "Subject: ${full_subject}"
-      printf '%s' "$prio_headers"
-      echo ""
-      printf '%s\n' "$body"
-    } | sendmail "${sendmail_args[@]}" 2>/dev/null; then sent="sendmail"; fi
+    if build_watchdog_mime | sendmail "${sendmail_args[@]}" 2>/dev/null; then sent="sendmail"; fi
   else
     log "WARN: no MTA (sendmail/msmtp) — alert for ${name} logged only"
   fi

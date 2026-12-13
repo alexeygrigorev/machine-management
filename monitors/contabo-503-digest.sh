@@ -57,18 +57,43 @@ fetch_vm_query() {
 }
 
 send_mail() {
-  local subject="$1" body="$2" from_header="$ALERT_FROM"
+  local subject="$1" body="$2" from_header="$ALERT_FROM" py
   [[ -z "$ALERT_FROM_NAME" ]] || from_header="$ALERT_FROM_NAME <$ALERT_FROM>"
+  py="$(command -v python3 2>/dev/null || echo /usr/bin/python3)"
+  build_digest_mime() {
+    "$py" - "$from_header" "$TO" "$subject" "$body" <<'PY'
+import html, re, sys
+from email import policy
+from email.message import EmailMessage
+from_h, to_h, subj, body = sys.argv[1:5]
+url_re = re.compile(r'https?://[^\s<>"]+')
+def linkify(line):
+    out, pos = [], 0
+    for m in url_re.finditer(line):
+        if m.start() > pos: out.append(html.escape(line[pos:m.start()], quote=False))
+        u, tr = m.group(0), ""
+        while u and u[-1] in ".,;:!?)":
+            if u[-1] == ")" and u.count("(") >= u.count(")"): break
+            tr, u = u[-1] + tr, u[:-1]
+        if u: out.append(f'<a href="{html.escape(u, quote=True)}">{html.escape(u, quote=False)}</a>')
+        if tr: out.append(html.escape(tr, quote=False))
+        pos = m.end()
+    if pos < len(line): out.append(html.escape(line[pos:], quote=False))
+    return "".join(out)
+norm = (body or "").replace("\r\n", "\n").replace("\r", "\n").strip("\n")
+paras = re.split(r"\n[ \t]*\n+", norm) if norm.strip() else [""]
+html_body = "\n".join("<p>" + "<br>".join(linkify(l) for l in p.split("\n")) + "</p>" for p in paras)
+msg = EmailMessage(policy=policy.default.clone(max_line_length=0))
+msg["From"], msg["To"], msg["Subject"] = from_h, to_h, subj
+msg.set_content(body, cte="8bit")
+msg.add_alternative(html_body, subtype="html", cte="8bit")
+sys.stdout.write(msg.as_string())
+PY
+  }
   if command -v msmtp >/dev/null 2>&1; then
-    {
-      printf 'From: %s\nTo: %s\nSubject: %s\n\n' "$from_header" "$TO" "$subject"
-      printf '%s\n' "$body"
-    } | msmtp -a "$ALERT_MSMTP_ACCOUNT" -f "$ALERT_FROM" -- "$TO"
+    build_digest_mime | msmtp -a "$ALERT_MSMTP_ACCOUNT" -f "$ALERT_FROM" -- "$TO"
   elif command -v sendmail >/dev/null 2>&1; then
-    {
-      printf 'From: %s\nTo: %s\nSubject: %s\n\n' "$from_header" "$TO" "$subject"
-      printf '%s\n' "$body"
-    } | sendmail -t -f "$ALERT_FROM"
+    build_digest_mime | sendmail -t -f "$ALERT_FROM"
   else
     log "ERROR no direct mail transport is installed; cannot notify $TO"
     return 1
