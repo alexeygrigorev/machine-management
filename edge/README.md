@@ -54,6 +54,21 @@ rendered on the operator box from `$X_ORIGIN_VERIFY` and exists only on the
 Contabo hosts (`0600`). The repo holds only `origin-verify.yml.example` with
 a placeholder.
 
+## Contabo-b bare-IP HTTPS traffic
+
+On 2026-12-13, requests addressed to `169.58.124.141` hit Coolify's
+`catchall@file` and triggered `F4_catchall_503_burst`. The
+`contabo-b-bare-origin@file` router gives that exact HTTPS Host its own
+counter and continues to return Coolify's existing 503. Requests for
+unmatched domain names still reach the catchall.
+
+Install `edge/traefik/contabo-b-bare-origin.yml` at
+`/data/coolify/proxy/dynamic/contabo-b-bare-origin.yml` on contabo-b. Stage
+the file outside the watched directory and rename it into place on the
+same filesystem. Traefik reloads it through the file provider. Check the
+bare-IP router counter and both public AISL and Relay health endpoints.
+To roll back, move the file out of the watched directory.
+
 ## Coolify API for GHA (t1040u)
 
 DOCKER-USER keeps host `:8000` closed. GHA reaches Coolify via Traefik:

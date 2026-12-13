@@ -1,0 +1,11 @@
+http:
+  routers:
+    contabo-b-bare-origin:
+      entryPoints:
+        - https
+      rule: "Host(`169.58.124.141`)"
+      priority: 1
+      tls: {}
+      # Use the same empty service as Coolify's catchall. The response stays
+      # 503, but bare-IP requests have their own router counter.
+      service: noop@file
