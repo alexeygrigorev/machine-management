@@ -607,9 +607,43 @@ class RollingTests(unittest.TestCase):
         self.assertEqual(rolling.reconcile(self.config, self.call, self.state, True), 'deployed')
         self.assertEqual(self.writes[-1][1], '/api/v1/deploy?uuid=native')
 
+    def test_stopped_opted_in_app_redeploys_the_same_release_without_patching(self):
+        config = {**self.config, 'recover_stopped': True, 'guard_routing_overlap': True}
+        with patch.object(rolling, 'public_backend_exists', return_value=False), \
+                patch.object(rolling, 'verify_routing_overlap') as overlap:
+            self.assertEqual(rolling.reconcile(config, self.call, self.state), 'planned')
+            self.assertEqual(self.writes, [])
+            self.assertEqual(rolling.reconcile(config, self.call, self.state, True), 'deployed')
+            overlap.assert_not_called()
+        self.assertEqual(self.writes, [('POST', '/api/v1/deploy?uuid=native', None)])
+
+    def test_stopped_app_without_opt_in_is_left_stopped(self):
+        with patch.object(rolling, 'public_backend_exists') as backend:
+            self.assertEqual(rolling.reconcile(self.config, self.call, self.state, True), 'in-sync')
+            backend.assert_not_called()
+        self.assertEqual(self.writes, [])
+
+    def test_running_container_overrides_stale_coolify_status(self):
+        self.app['status'] = 'exited:unhealthy'
+        config = {**self.config, 'recover_stopped': True}
+        with patch.object(rolling, 'public_backend_exists', return_value=True):
+            self.assertEqual(rolling.reconcile(config, self.call, self.state, True), 'in-sync')
+        self.assertEqual(self.writes, [])
+
+    def test_failed_backend_inspection_never_requests_recovery(self):
+        config = {**self.config, 'recover_stopped': True, 'ssh_host': 'node'}
+        error = subprocess.CalledProcessError(255, 'ssh')
+        with patch.object(rolling.subprocess, 'check_output', side_effect=error):
+            with self.assertRaises(subprocess.CalledProcessError):
+                rolling.reconcile(config, self.call, self.state, True)
+        self.assertEqual(self.writes, [])
+
     def test_busy_application_is_not_redeployed(self):
         self.deployments = [{'status': 'in_progress'}]
-        self.assertEqual(rolling.reconcile(self.config, self.call, self.state, True), 'busy')
+        config = {**self.config, 'recover_stopped': True}
+        with patch.object(rolling, 'public_backend_exists') as backend:
+            self.assertEqual(rolling.reconcile(config, self.call, self.state, True), 'busy')
+            backend.assert_not_called()
         self.assertEqual(self.writes, [])
 
     def test_any_active_configured_rollout_blocks_a_new_follower_deploy(self):

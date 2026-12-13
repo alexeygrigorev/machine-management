@@ -100,6 +100,11 @@ Each minute the follower:
 3. Verifies the control-plane drain-hook checksum and refuses native settings
    that prevent health-gated rolling replacement.
 4. Skips queued/running deployments and makes no writes when already in sync.
+   CMP opts in to `recover_stopped`. The follower checks Docker for running
+   production containers of the public Application. If none exist, it
+   requests a native deployment from the healthy private release even when
+   the image and last successful deployment still match. An authorized CMP
+   public maintenance stop requires pausing the follower first.
 5. Copies runtime environment changes as literal values through the Coolify
    API, without printing them or deleting any secret.
 6. Updates the native image and requests one normal native deployment.

@@ -458,6 +458,18 @@ def source_image_tag_pattern(config):
     return formats[tag_format]
 
 
+def public_backend_exists(config):
+    uuid = config['app_uuid']
+    if not re.fullmatch('[a-z0-9]+', uuid):
+        raise ValueError('Invalid application identifier')
+    output = subprocess.check_output(
+        ['ssh', '-o', 'BatchMode=yes', config['ssh_host'],
+         'sudo docker ps -q --filter label=coolify.applicationUuid=' + uuid
+         + ' --filter label=coolify.pullRequestId=0'],
+        text=True, stderr=subprocess.DEVNULL, timeout=30)
+    return bool(output.strip())
+
+
 def verify_routing_overlap(config, desired_labels):
     """Traefik rejects duplicate named definitions when properties differ."""
     uuid = config['app_uuid']
@@ -547,9 +559,12 @@ def reconcile(config, call, state=source_state, apply=False):
     # already has the target tag. Never let a failed rollout look converged.
     last = deployments[0] if deployments else {}
     needs_retry = last.get('status') in ('failed', 'cancelled', 'cancelled-by-user')
-    if not changed_env and not changed_image and not changed_labels and not changed_health_check and not changed_limits and not needs_retry:
+    # A Stop removes the backend without changing the last deployment record.
+    stopped = config.get('recover_stopped') is True and not public_backend_exists(config)
+    if not any((changed_env, changed_image, changed_labels, changed_health_check,
+                changed_limits, needs_retry, stopped)):
         return 'in-sync'
-    if config.get('guard_routing_overlap'):
+    if config.get('guard_routing_overlap') and not stopped:
         verify_routing_overlap(config, base64.b64decode(desired_labels).decode())
     if not apply:
         return 'planned'
