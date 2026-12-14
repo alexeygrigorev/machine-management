@@ -19,6 +19,14 @@
 #      shipper timestamp is verified against pg_stat_archiver + spool before
 #      paging, so an idle DB is not a FAIL while a real archiving/shipper
 #      stop still pages (a3348a3e/t1862u).
+#   6. Website production worker (CHECK_WEBSITE_WORKER=1, contabo-a only):
+#      out-of-process Docker watch for the singleton
+#      coolify.resourceName=website-production-worker. Detects absent /
+#      stopped / exited / created / unhealthy containers via `docker ps -a`
+#      + `docker inspect` (read-only, never restarts). Alert-only: recovery
+#      stays a supported Coolify redeploy / fenced rollout, never a blind
+#      `docker start`. 2026-12-14 the worker ran unhealthy 12:36-13:17 CET
+#      with a stale jobs_worker heartbeat and no page; this check pages it.
 #
 # Alerting: on failure, sends email to ALERT_TO (default dev@dtcdev.click).
 # Relay checks use direct SES SMTP; other checks use Relay's `alerts` sender,
@@ -117,6 +125,19 @@ else
   SKIP_BACKUP_CHECKS="${SKIP_BACKUP_CHECKS:-0}"
 fi
 SKIP_DISK_CHECK="${SKIP_DISK_CHECK:-0}"
+
+# --- website production worker (a58be1a5, 2026-12-14) ---
+# Out-of-process Docker watch for the singleton website worker on contabo-a.
+# Opt-in: set CHECK_WEBSITE_WORKER=1 only on the host that runs the worker
+# (contabo-a). Everywhere else the check SKIPs, so contabo-b never pages for
+# a container it should not have. Alert-only: this check never runs
+# `docker start/restart/rm/exec` — recovery stays a supported Coolify
+# redeploy / fenced rollout after the dev@ page.
+CHECK_WEBSITE_WORKER="${CHECK_WEBSITE_WORKER:-0}"
+WEBSITE_WORKER_LABEL="${WEBSITE_WORKER_LABEL:-website-production-worker}"
+WEBSITE_WORKER_CONTAINER="${WEBSITE_WORKER_CONTAINER:-}"
+# A `starting` health during a fresh recreate is a deploy, not an outage.
+WEBSITE_WORKER_START_GRACE_SEC="${WEBSITE_WORKER_START_GRACE_SEC:-180}"
 
 PG_SHARED_CONTAINER="${PG_SHARED_CONTAINER:-}"
 # Coolify standalone-postgresql creates only the POSTGRES_USER role (pgadmin) —
@@ -1225,6 +1246,80 @@ check_created_containers() {
   mark_ok "$name"
 }
 
+# Website production worker (a58be1a5, 2026-12-14): out-of-process Docker watch.
+# The worker's own in-app schedule check cannot observe a fully stuck worker,
+# and Docker `unless-stopped` does not restart an unhealthy container. This
+# independent host check pages dev@ when the singleton is absent / stopped /
+# exited / created / dead / paused / restarting / unhealthy, or when its
+# Docker healthcheck is missing. Read-only: only `docker ps -a` + `docker
+# inspect` (never start/restart/rm/exec). Recovery stays a supported Coolify
+# redeploy / fenced rollout after the page.
+check_website_worker() {
+  local name="website-worker"
+  if [[ "${CHECK_WEBSITE_WORKER:-0}" != "1" ]]; then
+    log "SKIP check=${name} (CHECK_WEBSITE_WORKER!=1; enable only on the worker host)"
+    return
+  fi
+  if ! command -v docker >/dev/null 2>&1; then
+    log "FAIL check=${name}: docker not found on $(hostname)"
+    send_alert "$name" "FAIL" "Cannot verify website production worker on $(hostname): docker binary missing."
+    FAILED=1; return
+  fi
+  local label="${WEBSITE_WORKER_LABEL:-website-production-worker}"
+  local ids="" id
+  if [[ -n "${WEBSITE_WORKER_CONTAINER:-}" ]]; then
+    if docker inspect "$WEBSITE_WORKER_CONTAINER" >/dev/null 2>&1; then
+      ids="$WEBSITE_WORKER_CONTAINER"
+    else
+      ids=""
+    fi
+  else
+    ids="$(docker ps -a --filter "label=coolify.resourceName=${label}" --format '{{.ID}}' 2>/dev/null || true)"
+  fi
+  if [[ -z "${ids// /}" ]]; then
+    log "FAIL check=${name}: absent (no container with label coolify.resourceName=${label})"
+    send_alert "$name" "FAIL" "Website production worker absent on $(hostname): no container with label coolify.resourceName=${label}. Expected singleton worker (e.g. worker-k7iwuoavkuajhiyhrvpgovr2). Recover via supported Coolify redeploy / fenced rollout; this monitor never restarts it."
+    FAILED=1; return
+  fi
+  local now healthy_found=0 starting_grace_found=0 summary="" cname cstatus chealth cfail cstarted cimage age
+  now="$(date +%s)"
+  # shellcheck disable=SC2086
+  for id in $ids; do
+    cname="$(docker inspect -f '{{.Name}}' "$id" 2>/dev/null || echo "$id")"
+    cname="${cname#/}"
+    cstatus="$(docker inspect -f '{{.State.Status}}' "$id" 2>/dev/null || echo unknown)"
+    chealth="$(docker inspect -f '{{with .State.Health}}{{.Status}}{{else}}none{{end}}' "$id" 2>/dev/null || echo unknown)"
+    cfail="$(docker inspect -f '{{with .State.Health}}{{.FailingStreak}}{{else}}0{{end}}' "$id" 2>/dev/null || echo 0)"
+    cstarted="$(docker inspect -f '{{.State.StartedAt}}' "$id" 2>/dev/null || echo "")"
+    cimage="$(docker inspect -f '{{.Config.Image}}' "$id" 2>/dev/null || echo unknown)"
+    # Sanitize: image may contain a digest; keep it short, strip newlines.
+    cimage="$(printf '%s' "$cimage" | tr -d '\n' | cut -c1-120)"
+    age=-1
+    if [[ -n "$cstarted" ]]; then
+      age=$(( now - $(date -d "$cstarted" +%s 2>/dev/null || echo "$now") ))
+    fi
+    # Ownership-only detail: never emit env, mounts, or full inspect.
+    summary="${summary} ${cname}(status=${cstatus} health=${chealth} failing=${cfail} age=${age}s image=${cimage})"
+    if [[ "$cstatus" == "running" && "$chealth" == "healthy" ]]; then
+      healthy_found=1
+    elif [[ "$cstatus" == "running" && "$chealth" == "starting" && "$age" -ge 0 && "$age" -lt "${WEBSITE_WORKER_START_GRACE_SEC:-180}" ]]; then
+      starting_grace_found=1
+    fi
+  done
+  summary="$(printf '%s' "$summary" | tr -s ' ' | cut -c1-800)"
+  if [[ "$healthy_found" == "1" ]]; then
+    log "OK check=${name}:${summary}"
+    mark_ok "$name"; return
+  fi
+  if [[ "$starting_grace_found" == "1" ]]; then
+    log "OK check=${name}: starting within grace (${WEBSITE_WORKER_START_GRACE_SEC}s):${summary}"
+    mark_ok "$name"; return
+  fi
+  log "FAIL check=${name}:${summary}"
+  send_alert "$name" "FAIL" "Website production worker not healthy on $(hostname):${summary}. The singleton worker is absent, stopped, or unhealthy (stale jobs_worker heartbeat). This monitor only pages; recover via supported Coolify redeploy / fenced rollout, never a blind docker restart."
+  FAILED=1; return
+}
+
 # ---- run ----
 # Set SKIP_PG_SHARED=1 / SKIP_PG_RELAY=1 on hosts that cannot reach Postgres
 # (e.g. contabo-a when PG is docker-only on contabo-b).
@@ -1322,6 +1417,10 @@ fi
 # Residual Created-container detection runs on every node with docker
 # (self-heal stays with cmp-created-watchdog on contabo-a only).
 check_created_containers
+
+# Website production worker: independent out-of-process Docker watch.
+# Enable only on the worker host (contabo-a: CHECK_WEBSITE_WORKER=1).
+check_website_worker
 
 if [[ "${SKIP_BACKUP_CHECKS:-0}" == "1" ]]; then
   if [[ "${SKIP_BACKUP_CHECKS_AUTO:-0}" == "1" ]]; then
@@ -1428,6 +1527,7 @@ prune_stale_checks() {
   valid_checks["disk-root"]=1
   valid_checks["aisl-q"]=1
   valid_checks["cmp-callbacks"]=1
+  valid_checks["website-worker"]=1
   local sc
   for sc in ${STANDBY_CHECKS:-}; do valid_checks["pgstandby-${sc%%=*}"]=1; done
   for sc in ${SLOT_CHECKS:-}; do valid_checks["pgslot-${sc%%:*}"]=1; done

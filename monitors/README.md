@@ -225,9 +225,36 @@ Test: `bash monitors/tests/test-coolify-proxy-networks.sh`
 | Host | Role | Required env skips |
 |------|------|--------------------|
 | **contabo-b** `.141` | data node: Postgres, nightly `.dump.gz`, WAL shipper; sole on-node public HTTP/content pager | public checks **ON** (`SKIP_PUBLIC_HTTP_CHECKS=0`); backup checks **ON** (`SKIP_BACKUP_CHECKS` unset/0); `WAL_STACKS="pg-shared pg-relay"` |
-| **contabo-a** `.163` | Coolify CP + obs (VictoriaMetrics/Logs) | **`SKIP_PUBLIC_HTTP_CHECKS=1`** prevents duplicate public pages. **`SKIP_BACKUP_CHECKS=1`** mandatory — dumps/WAL markers are not local (t1146u checks + t1209u false-FAIL storm). Prefer `SKIP_PG_SHARED=1` / `SKIP_PG_RELAY=1` when PG is docker-only on `.141`. |
+| **contabo-a** `.163` | Coolify CP + obs (VictoriaMetrics/Logs) + website worker host | **`SKIP_PUBLIC_HTTP_CHECKS=1`** prevents duplicate public pages. **`SKIP_BACKUP_CHECKS=1`** mandatory — dumps/WAL markers are not local (t1146u checks + t1209u false-FAIL storm). Prefer `SKIP_PG_SHARED=1` / `SKIP_PG_RELAY=1` when PG is docker-only on `.141`. **`CHECK_WEBSITE_WORKER=1`** mandatory — the singleton `website-production-worker` lives here; contabo-b leaves it `0` (SKIPs, never pages). |
 
 `install-coolify-healthcheck.sh` never overwrites an existing `/etc/coolify-healthcheck.env`. After install on **contabo-a**, confirm `SKIP_BACKUP_CHECKS=1` is set before enabling mail alerts.
+
+## Website production worker watch (2026-12-14, intake a58be1a5)
+
+Out-of-process Docker watch for the singleton `website-production-worker`
+(Coolify `resourceName=website-production-worker`, stable container
+`worker-k7iwuoavkuajhiyhrvpgovr2`) on contabo-a. On 2026-12-14 the worker ran
+unhealthy 12:36–13:17 CET with a stale `jobs_worker` heartbeat: Docker health
+(interval 30 s, retries 3 → 90 s to unhealthy) went unhealthy, `unless-stopped`
+never restarts an unhealthy container, and the in-app logical schedule check
+cannot observe a fully stuck worker. Recovery was a supported Coolify redeploy
+at 13:17:53 CET (container recreated 12:17:51Z, started 12:17:53Z).
+
+`check_website_worker` (in `coolify-healthcheck.sh`, every 5 min on contabo-a)
+is read-only (`docker ps -a` + `docker inspect`, never start/restart/rm/exec)
+and pages `dev@dtcdev.click` once per incident via the existing
+`incident-gate.sh` grouping (`website` service, one FAIL + one RECOVERED after
+5 min green, hourly ESCALATION on new reason/age). It detects absent (no
+container with the label), stopped/exited/created/dead/paused/restarting,
+unhealthy, missing healthcheck (fail-closed), and stuck `starting` beyond
+`WEBSITE_WORKER_START_GRACE_SEC` (default 180 s; fresh recreates stay green).
+At least one running healthy worker is OK (deploy overlap). Recovery stays a
+supported Coolify redeploy / fenced rollout — never a blind `docker start`.
+
+Enable only on contabo-a (`CHECK_WEBSITE_WORKER=1` in
+`/etc/coolify-healthcheck.env`); contabo-b SKIPs. Verify with
+`bash monitors/tests/test-website-worker-check.sh` (mocked Docker health
+transitions, dedupe, recovery, no secrets, no restart attempts).
 
 ## Alert noise controls (t1273u/t1274u)
 
