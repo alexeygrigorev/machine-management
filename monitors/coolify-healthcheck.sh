@@ -1251,8 +1251,8 @@ check_created_containers() {
 # and Docker `unless-stopped` does not restart an unhealthy container. This
 # independent host check pages dev@ when the singleton is absent / stopped /
 # exited / created / dead / paused / restarting / unhealthy, or when its
-# Docker healthcheck is missing. Read-only: only `docker ps -a` + `docker
-# inspect` (never start/restart/rm/exec). Recovery stays a supported Coolify
+# Docker healthcheck is absent and the worker heartbeat is stale. Read-only host
+# inspection (never start/restart/rm/exec). Recovery stays a supported Coolify
 # redeploy / fenced rollout after the page.
 check_website_worker() {
   local name="website-worker"
@@ -1297,6 +1297,17 @@ check_website_worker() {
     age=-1
     if [[ -n "$cstarted" ]]; then
       age=$(( now - $(date -d "$cstarted" +%s 2>/dev/null || echo "$now") ))
+    fi
+    # An external heartbeat may replace Docker health, never override a failed check.
+    if [[ "$cstatus" == running && "$chealth" == none ]]; then
+      local worker_pid heartbeat
+      worker_pid="$(docker inspect -f '{{.State.Pid}}' "$id" 2>/dev/null || true)"
+      if [[ "$worker_pid" =~ ^[1-9][0-9]+$ ]]; then
+        heartbeat="$(stat -c %Y "/proc/$worker_pid/root/tmp/jobs-worker.heartbeat" 2>/dev/null || true)"
+        if [[ "$heartbeat" =~ ^[0-9]+$ ]] && (( age >= 0 && heartbeat >= now - age && heartbeat <= $(date +%s) && now - heartbeat <= 90 )); then
+          chealth=healthy
+        fi
+      fi
     fi
     # Ownership-only detail: never emit env, mounts, or full inspect.
     summary="${summary} ${cname}(status=${cstatus} health=${chealth} failing=${cfail} age=${age}s image=${cimage})"

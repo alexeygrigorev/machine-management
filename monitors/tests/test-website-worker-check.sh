@@ -66,13 +66,14 @@ if [[ "${1:-}" == "inspect" ]]; then
     stopped) status="exited"; health="none"; started="2026-12-14T10:36:00Z" ;;
     starting-fresh) health="starting"; started="$(date -u '+%Y-%m-%dT%H:%M:%SZ')" ;;
     starting-stale) health="starting"; started="2026-12-14T10:36:00Z" ;;
-    no-health) health="none" ;;
+    heartbeat-fresh|heartbeat-stale|no-health) health="none" ;;
     multi)
       if [[ "$cid" == "deadbeef0001" ]]; then status="exited"; health="none"; started="2026-12-14T10:36:00Z"
       else status="running"; health="healthy"; started="2026-12-14T12:17:53Z"; fi
       ;;
   esac
   if [[ "$*" == *".Name"* && "$*" != *".State"* && "$*" != *".Config"* ]]; then echo "/${cname}"; exit 0; fi
+  if [[ "$*" == *".State.Pid"* ]]; then echo 99999999; exit 0; fi
   if [[ "$*" == *".State.Status"* ]]; then echo "$status"; exit 0; fi
   if [[ "$*" == *".State.Health"* && "$*" == *"FailingStreak"* ]]; then echo "$failing"; exit 0; fi
   if [[ "$*" == *".State.Health"* ]]; then echo "$health"; exit 0; fi
@@ -83,6 +84,19 @@ if [[ "${1:-}" == "inspect" ]]; then
 fi
 echo "stub docker: unsupported: $*" >&2; exit 99
 EOF
+cat > "$TMP/wbin/stat" <<'STUB'
+#!/usr/bin/env bash
+if [[ "${*: -1}" == /proc/99999999/root/tmp/jobs-worker.heartbeat ]]; then
+  case "$STUB_WW_MODE" in
+    heartbeat-fresh) date +%s ;;
+    heartbeat-stale) echo "$(($(date +%s) - 120))" ;;
+    *) exit 1 ;;
+  esac
+else
+  exec /usr/bin/stat "$@"
+fi
+STUB
+chmod +x "$TMP/wbin/stat"
 cat > "$TMP/wbin/curl" <<'EOF'
 #!/usr/bin/env bash
 echo "200"; exit 0
@@ -156,6 +170,11 @@ if [[ $WW_RC -ne 0 && "$WW_OUT" == *'FAIL check=website-worker'* ]]; then pass "
 # W7: running without healthcheck -> FAIL (misconfig, fail-closed)
 s="$(mkstate)"; run_ww no-health 1 180 "$s"
 if [[ $WW_RC -ne 0 && "$WW_OUT" == *'FAIL check=website-worker'* ]]; then pass "W7 missing healthcheck FAILs closed"; else fail "W7 no-health (rc=$WW_RC) -- $WW_OUT"; fi
+
+s="$(mkstate)"; run_ww heartbeat-fresh 1 180 "$s"
+if [[ $WW_RC -eq 0 && "$WW_OUT" == *'OK check=website-worker'* ]]; then pass "fresh external heartbeat"; else fail "fresh heartbeat $WW_OUT"; fi
+s="$(mkstate)"; run_ww heartbeat-stale 1 180 "$s"
+if [[ $WW_RC -ne 0 && "$WW_OUT" == *'FAIL check=website-worker'* ]]; then pass "stale external heartbeat"; else fail "stale heartbeat $WW_OUT"; fi
 
 # W8: deploy overlap (one stopped + one healthy) -> OK
 s="$(mkstate)"; run_ww multi 1 180 "$s"
