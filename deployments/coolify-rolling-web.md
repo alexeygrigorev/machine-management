@@ -77,7 +77,7 @@ an hour, racing the promote workflow and starting `website-b` before the
 migration it needed (website intake 0f5c8c4d). Do not turn it back on
 without retiring that schedule.
 
-Each minute the follower:
+The follower runs two minutes after each completed check. It reads the live drain hook through the container process filesystem and queries the Docker API for running containers. On each pass it performs these checks.
 
 1. Inspects the source container over SSH. If it is absent/unhealthy, public
    web stays on its current release. Each private release deployment

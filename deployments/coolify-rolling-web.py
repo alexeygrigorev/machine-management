@@ -282,7 +282,7 @@ def github_green_source_state(config, gh_runner=_gh_cli, cache_path=None):
 
     With cache_path, the runs list is a conditional request and each completed
     run's resolution (immutable once completed) is cached, so an unchanged
-    main costs no counted GitHub API calls (b5b1d794: the per-minute poll and
+    main costs no counted GitHub API calls (b5b1d794: the periodic poll and
     artifact/log downloads exhausted the shared 5000/h budget).
     """
     repo = config['github_repository']
@@ -390,6 +390,14 @@ def _github_green_from_runs(config, repo, runs, gh_runner, resolved):
     raise SourceUnavailable('No green main release available', reason='no-healthy-container')
 
 
+def running_containers(filters, field='.Id'):
+    """Query the local Docker API on the SSH host, returning only selected fields."""
+    query = shlex.quote('filters=' + json.dumps(filters, separators=(',', ':')))
+    return ('response=$(sudo curl -fsS --max-time 15 --unix-socket /var/run/docker.sock '
+            'http://localhost/containers/json -G --data-urlencode ' + query +
+            ') && printf %s "$response" | jq -cr ' + shlex.quote('.[] | ' + field))
+
+
 def source_state(config):
     if config.get('source_kind') == 'github-green-main':
         cache_path = config.get('github_cache_file')
@@ -408,7 +416,7 @@ def source_state(config):
         prefix = config['source_container_prefix']
         if not re.fullmatch(r'[a-zA-Z0-9_.-]+', prefix):
             raise ValueError('Invalid source container prefix')
-        ids = subprocess.check_output(ssh + ['sudo docker ps -q --filter name=' + shlex.quote(prefix)], text=True, timeout=30).split()
+        ids = subprocess.check_output(ssh + [running_containers({'name': [prefix]})], text=True, timeout=30).split()
         if not ids:
             raise SourceUnavailable('No running source web container', reason='no-running-container')
         if not all(re.fullmatch('[a-f0-9]{12,64}', item) for item in ids):
@@ -464,8 +472,7 @@ def public_backend_exists(config):
         raise ValueError('Invalid application identifier')
     output = subprocess.check_output(
         ['ssh', '-o', 'BatchMode=yes', config['ssh_host'],
-         'sudo docker ps -q --filter label=coolify.applicationUuid=' + uuid
-         + ' --filter label=coolify.pullRequestId=0'],
+         running_containers({'label': ['coolify.applicationUuid=' + uuid, 'coolify.pullRequestId=0']})],
         text=True, stderr=subprocess.DEVNULL, timeout=30)
     return bool(output.strip())
 
@@ -476,8 +483,7 @@ def verify_routing_overlap(config, desired_labels):
     if not re.fullmatch('[a-z0-9]+', uuid):
         raise ValueError('Invalid application identifier')
     output = subprocess.check_output(['ssh', '-o', 'BatchMode=yes', config['ssh_host'],
-        'sudo docker inspect --format ' + shlex.quote('{{json .Config.Labels}}') +
-        ' $(sudo docker ps -q --filter label=dtc.rolling-web.application=' + uuid + ')'],
+        running_containers({'label': ['dtc.rolling-web.application=' + uuid]}, '.Labels')],
         text=True, stderr=subprocess.DEVNULL, timeout=30)
 
     def definitions(labels):
@@ -673,7 +679,9 @@ def verify_control_plane(config):
     expected = config['control_plane']
     output = subprocess.check_output(['ssh', '-F', '/home/alexey/.ssh/config',
         '-i', '/home/alexey/.ssh/id_contabo', '-o', 'BatchMode=yes', expected['ssh_host'],
-        'sudo docker exec coolify sha256sum app/Jobs/ApplicationDeploymentJob.php'],
+        """pid=$(sudo curl -fsS --max-time 15 --unix-socket /var/run/docker.sock http://localhost/containers/coolify/json |
+            jq -er 'select(.State.Running and .State.Pid > 1) | .State.Pid') &&
+            sudo sha256sum -- "/proc/$pid/root/var/www/html/app/Jobs/ApplicationDeploymentJob.php" """],
         text=True, stderr=subprocess.DEVNULL, timeout=30)
     if output.split()[0] != expected['job_sha256']:
         raise ValueError('Control-plane drain hook is missing or changed; keep current public release')

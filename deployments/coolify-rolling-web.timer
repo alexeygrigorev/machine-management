@@ -1,9 +1,9 @@
 [Unit]
-Description=Check validated production web releases each minute
+Description=Check validated production web releases every two minutes
 
 [Timer]
 OnBootSec=30
-OnUnitInactiveSec=60
+OnUnitInactiveSec=120
 
 [Install]
 WantedBy=timers.target

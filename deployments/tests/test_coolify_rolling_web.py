@@ -86,8 +86,19 @@ class RollingTests(unittest.TestCase):
         with patch.object(rolling.subprocess, 'check_output', return_value='different  job.php\n'):
             with self.assertRaises(ValueError):
                 rolling.verify_control_plane(config)
-        with patch.object(rolling.subprocess, 'check_output', return_value='expected  job.php\n'):
+        with patch.object(rolling.subprocess, 'check_output', return_value='expected  job.php\n') as run:
             rolling.verify_control_plane(config)
+        command = run.call_args.args[0][-1]
+        self.assertIn('/proc/$pid/root/', command)
+        self.assertIn('.State.Running', command)
+        self.assertNotIn('docker exec', command)
+
+    def test_running_container_query_filters_on_daemon(self):
+        command = rolling.running_containers({'label': ['a=b', 'c=d']}, '.Labels')
+        self.assertIn('/containers/json', command)
+        self.assertIn('filters={"label":["a=b","c=d"]}', command)
+        self.assertIn('.[] | .Labels', command)
+        self.assertNotIn('docker ps', command)
 
     def test_helper_binding_requires_exact_versioned_host_file(self):
         hashes = {name: 'a' * 64 for name in rolling.ASSET_TARGETS}
