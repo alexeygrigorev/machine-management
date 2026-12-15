@@ -27,7 +27,7 @@ HOOK = '''            // DTC web drain: the replacement is healthy before old tr
 '''
 
 
-def patch(original):
+def drain_patch(original):
     digest = hashlib.sha256(original).hexdigest()
     if digest == PREVIOUS:
         old_hook = HOOK.replace("custom_docker_run_options, '/opt/rolling-launch.py'", "health_check_command, '8099/ready'")
@@ -41,6 +41,56 @@ def patch(original):
     if text.count(ANCHOR) != 1:
         raise ValueError('Drain insertion point is not unique')
     return text.replace(ANCHOR, ANCHOR + HOOK).encode()
+
+
+DRAIN_ONLY = 'ab3a3e67ba3aa565a1521f6f484715629e37c4d473fc04c377dda3e28b11ce43'
+METHOD = """    private function dtcWebsiteProbe(): bool
+    {
+        if ($this->pull_request_id !== 0 || ! in_array($this->application->uuid, ['nax9srpks6z7w1jgpebiuwuo', 'd18vjytnnuq6xyzi71ulnnhk'], true)) {
+            return false;
+        }
+        if ($this->application->isHealthcheckDisabled() || $this->application->custom_healthcheck_found
+            || $this->application->build_pack !== 'dockerimage'
+            || $this->application->health_check_type !== 'cmd'
+            || $this->application->health_check_command !== 'python /opt/coolify-healthcheck.py'
+            || ! str_contains((string) $this->application->custom_docker_run_options, '/opt/rolling-launch.py')) {
+            throw new DeploymentException('Unexpected website rolling configuration.');
+        }
+
+        return true;
+    }
+
+"""
+PROBE = """$this->dtcWebsiteProbe()
+                                    ? 'python3 /usr/local/sbin/coolify-web-drain.py --probe '.escapeshellarg($this->application->uuid).' '.$escapedContainerName
+                                    : """
+DRAIN = """ . ($this->dtcWebsiteProbe() ? ' '.escapeshellarg($this->container_name) : '')"""
+
+
+def patch(original):
+    if hashlib.sha256(original).hexdigest() != DRAIN_ONLY:
+        original = drain_patch(original)
+    if hashlib.sha256(original).hexdigest() != DRAIN_ONLY:
+        raise ValueError('Unexpected base drain patch')
+    text = original.decode()
+    compose = "        if ($this->application->isHealthcheckDisabled()) {\n            data_forget($docker_compose, 'services.'.$this->container_name.'.healthcheck');"
+    changes = [
+        ('    private function health_check()', METHOD + '    private function health_check()'),
+        (compose, """        if ($this->dtcWebsiteProbe()) {
+            $docker_compose['services'][$this->container_name]['healthcheck'] = ['disable' => true];
+        } else""" + compose.lstrip()),
+        ('"docker inspect --format=\'{{json .State.Health.Status}}\' {$escapedContainerName}"',
+         PROBE + '"docker inspect --format=\'{{json .State.Health.Status}}\' {$escapedContainerName}"'),
+        ('"docker inspect --format=\'{{json .State.Health.Log}}\' {$escapedContainerName}"',
+         """$this->dtcWebsiteProbe() ? "echo '[]'" : "docker inspect --format='{{json .State.Health.Log}}' {$escapedContainerName}" """.rstrip()),
+        ("coolify-web-drain.py '.escapeshellarg($containerName)",
+         "coolify-web-drain.py '.escapeshellarg($containerName)" + DRAIN),
+    ]
+    for anchor, replacement in changes:
+        if text.count(anchor) != 1:
+            raise ValueError('Website gate insertion point not unique')
+        text = text.replace(anchor, replacement)
+    return text.encode()
 
 
 if __name__ == '__main__':

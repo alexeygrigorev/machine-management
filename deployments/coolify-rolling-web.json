@@ -198,7 +198,7 @@
   },
   "control_plane": {
     "ssh_host": "contabo-a",
-    "job_sha256": "ab3a3e67ba3aa565a1521f6f484715629e37c4d473fc04c377dda3e28b11ce43",
+    "job_sha256": "def8e70ecb87b64df8f19a22463d81c67e4789c77c716f215670c74264ddc2b2",
     "coolify_version": "4.4.7"
   },
   "readiness": {

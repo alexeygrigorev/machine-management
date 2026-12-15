@@ -282,6 +282,28 @@ removes that backend after `/ready` returns 503. Only afterward does Coolify
 send TERM and apply the 45-second stop grace. If the prerequisite fails, the
 old container is retained.
 
+For the two website production UUIDs only, keep Coolify's command health
+configuration enabled. The pinned job replaces the generated Compose probe
+with `disable: true` and substitutes a deployment-only HTTP check inside the
+existing retry loop. The host helper uses root, nsenter and curl to reach the
+exact candidate's loopback in its network namespace. It requires HTTP 200
+from both the live app on port 8001 and the latched readiness agent on 8099,
+with the same container ID, process ID and start time before and after.
+A failed check stays in `starting` until Coolify retries or rolls back. The
+drain hook checks the named replacement again after proxy discovery.
+Other applications retain Docker health checks. Keep Traefik health checks
+and independent monitoring active.
+
+Coordinate this upgrade with a quiet deployment queue. Install the helper
+and job together, then update the follower's pinned configuration before
+resuming promotions. A checksum mismatch deliberately blocks promotion.
+Verify each role on its next rolling deploy, including proxy readiness and
+absence of recurring Docker checks. For rollback, restore the previous
+job from the installer's private backup and matching follower configuration,
+recreate only the control plane with the same Compose files and project,
+and redeploy the website roles one at a time to restore Docker probes.
+The new helper accepts the previous job's single-argument drain command.
+
 [`patch-coolify-drain.py`](patch-coolify-drain.py) checks the complete original
 job checksum and refuses an unreviewed source version. Install from Hetzner:
 
