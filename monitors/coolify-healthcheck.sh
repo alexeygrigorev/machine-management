@@ -1254,6 +1254,27 @@ check_created_containers() {
 # Docker healthcheck is absent and the worker heartbeat is stale. Read-only host
 # inspection (never start/restart/rm/exec). Recovery stays a supported Coolify
 # redeploy / fenced rollout after the page.
+# Opt in only on the local default Docker context. Keep the full inspect
+# response (including environment variables) inside the pipe, never in logs.
+worker_snapshot() {
+  local id="$1" row
+  if [[ "${WEBSITE_WORKER_LOCAL_API:-0}" == 1 && -z "${DOCKER_CONTEXT:-}${DOCKER_HOST:-}" &&
+        "$id" =~ ^[a-zA-Z0-9][a-zA-Z0-9_.-]*$ ]] && command -v jq >/dev/null &&
+     row="$(curl -q -fs --noproxy '*' --unix-socket /var/run/docker.sock --max-time 3 \
+       "http://localhost/v1.44/containers/$id/json" 2>/dev/null |
+       jq -er -s '
+         select(length == 1) | .[0] |
+         [.Name, .State.Status, (if .State.Health == null then "none" else .State.Health.Status end),
+          (.State.Health.FailingStreak // 0), .State.StartedAt, .Config.Image, .State.Pid] |
+         select(all(.[]; (type == "string" or type == "number") and
+                         (tostring | test("^[^|[:cntrl:]]+$")))) | join("|")' 2>/dev/null)"; then
+    printf '%s\n' "$row"
+    return
+  fi
+  # One consistent snapshot even when the API is unavailable or incompatible.
+  docker inspect -f '{{.Name}}|{{.State.Status}}|{{with .State.Health}}{{.Status}}|{{.FailingStreak}}{{else}}none|0{{end}}|{{.State.StartedAt}}|{{.Config.Image}}|{{.State.Pid}}' "$id" 2>/dev/null
+}
+
 check_website_worker() {
   local name="website-worker"
   if [[ "${CHECK_WEBSITE_WORKER:-0}" != "1" ]]; then
@@ -1285,13 +1306,12 @@ check_website_worker() {
   now="$(date +%s)"
   # shellcheck disable=SC2086
   for id in $ids; do
-    cname="$(docker inspect -f '{{.Name}}' "$id" 2>/dev/null || echo "$id")"
+    local snapshot worker_pid
+    if ! snapshot="$(worker_snapshot "$id")"; then
+      snapshot="$id|unknown|unknown|0||unknown|"
+    fi
+    IFS='|' read -r cname cstatus chealth cfail cstarted cimage worker_pid <<< "$snapshot"
     cname="${cname#/}"
-    cstatus="$(docker inspect -f '{{.State.Status}}' "$id" 2>/dev/null || echo unknown)"
-    chealth="$(docker inspect -f '{{with .State.Health}}{{.Status}}{{else}}none{{end}}' "$id" 2>/dev/null || echo unknown)"
-    cfail="$(docker inspect -f '{{with .State.Health}}{{.FailingStreak}}{{else}}0{{end}}' "$id" 2>/dev/null || echo 0)"
-    cstarted="$(docker inspect -f '{{.State.StartedAt}}' "$id" 2>/dev/null || echo "")"
-    cimage="$(docker inspect -f '{{.Config.Image}}' "$id" 2>/dev/null || echo unknown)"
     # Sanitize: image may contain a digest; keep it short, strip newlines.
     cimage="$(printf '%s' "$cimage" | tr -d '\n' | cut -c1-120)"
     age=-1
@@ -1300,8 +1320,7 @@ check_website_worker() {
     fi
     # An external heartbeat may replace Docker health, never override a failed check.
     if [[ "$cstatus" == running && "$chealth" == none ]]; then
-      local worker_pid heartbeat
-      worker_pid="$(docker inspect -f '{{.State.Pid}}' "$id" 2>/dev/null || true)"
+      local heartbeat
       if [[ "$worker_pid" =~ ^[1-9][0-9]+$ ]]; then
         heartbeat="$(stat -c %Y "/proc/$worker_pid/root/tmp/jobs-worker.heartbeat" 2>/dev/null || true)"
         if [[ "$heartbeat" =~ ^[0-9]+$ ]] && (( age >= 0 && heartbeat >= now - age && heartbeat <= $(date +%s) && now - heartbeat <= 90 )); then

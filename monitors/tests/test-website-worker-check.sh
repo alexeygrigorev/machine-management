@@ -72,14 +72,9 @@ if [[ "${1:-}" == "inspect" ]]; then
       else status="running"; health="healthy"; started="2026-12-14T12:17:53Z"; fi
       ;;
   esac
-  if [[ "$*" == *".Name"* && "$*" != *".State"* && "$*" != *".Config"* ]]; then echo "/${cname}"; exit 0; fi
-  if [[ "$*" == *".State.Pid"* ]]; then echo 99999999; exit 0; fi
-  if [[ "$*" == *".State.Status"* ]]; then echo "$status"; exit 0; fi
-  if [[ "$*" == *".State.Health"* && "$*" == *"FailingStreak"* ]]; then echo "$failing"; exit 0; fi
-  if [[ "$*" == *".State.Health"* ]]; then echo "$health"; exit 0; fi
-  if [[ "$*" == *".State.StartedAt"* ]]; then echo "$started"; exit 0; fi
-  if [[ "$*" == *".Config.Image"* ]]; then echo "ghcr.io/datatalksclub/website:20261214-test@sha256:abc123"; exit 0; fi
-  echo "/${cname}|${status}|${health}|${failing}|${started}|ghcr.io/datatalksclub/website:20261214-test"
+  echo inspect >> "$TRACE"
+  [[ "$*" == *".State.Pid"* && "$*" == *".State.Status"* && "$*" == *".Config.Image"* ]] || exit 99
+  echo "/${cname}|${status}|${health}|${failing}|${started}|ghcr.io/datatalksclub/website:20261214-test|99999999"
   exit 0
 fi
 echo "stub docker: unsupported: $*" >&2; exit 99
@@ -99,6 +94,16 @@ STUB
 chmod +x "$TMP/wbin/stat"
 cat > "$TMP/wbin/curl" <<'EOF'
 #!/usr/bin/env bash
+if [[ "$*" == *"--unix-socket"* ]]; then
+  echo api >> "$TRACE"
+  [[ "$*" == *"http://localhost/v1.44/containers/a30f8b65e997/json" ]] || exit 99
+  case "${API_MODE:-}" in
+    valid) echo '{"Name":"/mock","State":{"Status":"running","Health":{"Status":"unhealthy","FailingStreak":4},"Pid":1,"StartedAt":"2026-12-14T10:36:00Z"},"Config":{"Image":"test","Env":["SECRET=no-output"]}}' ;;
+    malformed) echo '{"State":{"Status":"running"}}' ;;
+    *) exit 28 ;;
+  esac
+  exit 0
+fi
 echo "200"; exit 0
 EOF
 cat > "$TMP/wbin/msmtp" <<'EOF'
@@ -124,7 +129,8 @@ run_ww() {
   : > "$TMP/mail"; : > "$TMP/mail-args"; : > "$TMP/relay-args"; : > "$TMP/relay-body"
   printf '%s\n' 'SKIP_PG_SHARED=1' 'SKIP_PG_RELAY=1' 'SKIP_DISK_CHECK=1' 'SKIP_BACKUP_CHECKS=1' 'SKIP_CREATED_CHECK=1' 'ALERT_TO=test@example.invalid.test' > "$TMP/env-ww"
   set +e
-  WW_OUT="$(STUB_WW_MODE="$mode" \
+  : > "$TMP/trace"
+  WW_OUT="$(TRACE="$TMP/trace" DOCKER_CONTEXT="" DOCKER_HOST="" STUB_WW_MODE="$mode" \
   COOLIFY_HEALTHCHECK_ENV_FILE="$TMP/env-ww" \
   STATE_DIR="$statedir" \
   LOCK_FILE="$TMP/wlock-$RANDOM" \
@@ -144,6 +150,16 @@ mkstate() { mktemp -d -p "$TMP"; }
 # W1: healthy running worker -> ALL_OK
 s="$(mkstate)"; run_ww healthy 1 180 "$s"
 if [[ $WW_RC -eq 0 && "$WW_OUT" == *'OK check=website-worker'* && "$WW_OUT" == *'ALL_OK'* ]]; then pass "W1 healthy worker green"; else fail "W1 healthy (rc=$WW_RC) -- $WW_OUT"; fi
+
+if [[ "$(cat "$TMP/trace")" == inspect ]]; then pass "single inspect"; else fail "inspect count"; fi
+s="$(mkstate)"; WEBSITE_WORKER_LOCAL_API=1 API_MODE=valid run_ww healthy 1 180 "$s"
+if [[ $WW_RC -ne 0 && "$WW_OUT" == *health=unhealthy* && "$WW_OUT" != *SECRET* && "$(cat "$TMP/trace")" == api ]] && ! grep -q SECRET "$TMP/relay-body"; then
+  pass "API unhealthy wins without leaking metadata"
+else fail "API unhealthy"; fi
+for mode in malformed timeout; do
+  s="$(mkstate)"; WEBSITE_WORKER_LOCAL_API=1 API_MODE="$mode" run_ww healthy 1 180 "$s"
+  if [[ $WW_RC -eq 0 && "$(cat "$TMP/trace")" == $'api\ninspect' ]]; then pass "$mode fallback"; else fail "$mode fallback"; fi
+done
 
 # W2: unhealthy (stale heartbeat, 12:36-13:17 CET shape) -> FAIL pages dev@
 s="$(mkstate)"; run_ww unhealthy 1 180 "$s"
