@@ -525,5 +525,26 @@ else
   fail "D29 8-app defaults"
 fi
 
+# D30 (96fdca46): a node removed from DEADMAN_HOSTS while failing must leave
+# the contabo incident: one RECOVERED after the green window, and a later real
+# failure of a listed node opens a NEW incident (FAIL mail, not HOLD; flap
+# window disabled so the post-RECOVERED persistence hold is not in play).
+SD30="$(mktemp -d -p "$TMP")"
+set +e
+STUB_DM_MISSING=old-a INCIDENT_GREEN_SEC=0 run_dm 'old-a node-b' "$GOOD_URLS" "$SD30" 0 >/dev/null
+out1="$(INCIDENT_GREEN_SEC=0 run_dm 'node-b node-c' "$GOOD_URLS" "$SD30" 0)"; rc1=$?
+out2="$(INCIDENT_GREEN_SEC=0 run_dm 'node-b node-c' "$GOOD_URLS" "$SD30" 0)"
+out3="$(STUB_DM_SSH_FAIL=node-c INCIDENT_GREEN_SEC=0 INCIDENT_FLAP_WINDOW_SEC=0 run_dm 'node-b node-c' "$GOOD_URLS" "$SD30" 0)"
+set -e
+rec_n="$(grep -c 'RECOVERED (svc-contabo)' "$SD30/mail/sent.tsv" 2>/dev/null || true)"
+fail_n="$(grep -c 'FAIL (node-node-c)' "$SD30/mail/sent.tsv" 2>/dev/null || true)"
+if [[ "$rc1" -eq 0 && "$out1" == *'RETIRED check=node-old-a'* && "$out2" != *'RETIRED'* \
+      && "$rec_n" == 1 && "$fail_n" == 1 && "$out3" != *'HOLD check=node-node-c'* \
+      && "$(cat "$SD30/node-old-a.state")" == *'STATUS=OK'* ]]; then
+  pass "D30 unlisted failing node retired: one RECOVERED, later real node FAIL pages"
+else
+  fail "D30 retire (rc1=$rc1 rec=$rec_n fail=$fail_n) -- $out1 // $out3 // $(cat "$SD30/mail/sent.tsv" 2>/dev/null)"
+fi
+
 echo "---- $PASS passed, $FAILN failed ----"
 [[ "$FAILN" -eq 0 ]]

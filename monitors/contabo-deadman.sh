@@ -684,6 +684,26 @@ else
   mark_ok_ops "drill-forced"
 fi
 
+retire_unlisted_nodes() {
+  # A node-* check that is no longer in DEADMAN_HOSTS will never run again,
+  # so it would sit in the contabo incident's FAILING list forever: the
+  # incident never closes and a later real node failure is HELD as "part of
+  # the open incident" instead of paging (96fdca46: contabo-a -> contabo-ci).
+  # Drop such members (and their FAIL state) once, as a green retirement.
+  local t h listed
+  _incident_load contabo
+  for t in $I_FAILING; do
+    [[ "$t" == node-* ]] || continue
+    listed=0
+    # shellcheck disable=SC2086
+    for h in $DEADMAN_HOSTS; do [[ "node-${h}" == "$t" ]] && listed=1; done
+    [[ "$listed" -eq 1 ]] && continue
+    log "RETIRED check=${t}: host not in DEADMAN_HOSTS (${DEADMAN_HOSTS}); removed from service incident 'contabo'"
+    mark_ok "$t"
+  done
+}
+retire_unlisted_nodes
+
 # shellcheck disable=SC2086
 for host in $DEADMAN_HOSTS; do
   check_node "$host"
