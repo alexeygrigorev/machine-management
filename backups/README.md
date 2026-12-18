@@ -18,7 +18,7 @@ panel Auto-Backup (out of scope for DR).
 
 | Stack | Databases | Container / port |
 |-------|-----------|------------------|
-| **pg-shared** | `cmp`, `aisl`, `website`, `biz_metrics` (one instance, separate DB names) | `PG_SHARED_CONTAINER` (or TCP `PGHOST_SHARED:PGPORT_SHARED`) |
+| **pg-shared** | `aisl`, `website`, `biz_metrics` (one instance, separate DB names; `cmp` dropped 2026-12-14, see Final CMP dump) | `PG_SHARED_CONTAINER` (or TCP `PGHOST_SHARED:PGPORT_SHARED`) |
 | **pg-relay** | `relay`, `relay_dev` (own instance, never shared) | `PG_RELAY_CONTAINER` (or TCP `PGHOST_RELAY:PGPORT_RELAY`) |
 | **pg-umami** (contabo-a) | `umami` (Umami analytics, ~18 MB live; Coolify service `postgresql` in resource `umami-analytics`) | `PG_UMAMI_CONTAINER` (or TCP `PGHOST_UMAMI:PGPORT_UMAMI`) |
 
@@ -111,6 +111,18 @@ Final full dump, taken after the last 09:00 UTC reminder run and before the stop
 
 Verified with `gzip -t` on both legs and `pg_restore --list` (106 tables).
 Local copy: `/var/backups/coolify-postgres/` on contabo-b (pruned by `LOCAL_KEEP_DAYS` as usual).
+
+**Superseded 2026-12-14: the `cmp` database was dropped.** After a second
+archive leg,
+`s3://dtc-coolify-backups-387546586013/coolify/postgres-archive/pg-shared/cmp/2026/12/cmp-final-20261214T070408Z.dump.gz`
+(96,202,419 bytes, 07:04Z), `cmp` was dropped from `pg-shared` and removed from
+`PG_SHARED_DBS` in `/etc/coolify-pg-dump.env` on contabo-b (file mtime
+2026-12-14 08:08 CET). The last daily-leg dump is
+`coolify/postgres/pg-shared/cmp/2026/12/14/cmp-pg-shared-20261214T0230+0100.dump.gz`
+(96,201,238 bytes). Since then no nightly `cmp` dump is produced by design;
+the healthcheck lists `cmp` in `RETIRED_DUMP_DBS` so `dump-cmp` is no longer
+expected (the stale `dump-cmp` page of 2026-12-15..18 was this monitor gap,
+intake e0a31656). Restore from the archive leg if the data is ever needed.
 
 
 ## IAM / bucket (MAIN, 2026-10-22)

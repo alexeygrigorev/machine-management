@@ -51,7 +51,7 @@ run_healthcheck() {
   WAL_SHIPPER_STATE_DIR="$TMP/state-shipper" WAL_STACKS="pg-shared" WAL_STALE_SECONDS=1200 \
   WAL_IDLE_REREAD_WAIT_SEC=0.1 \
   SKIP_PG_SHARED=1 SKIP_PG_RELAY=1 SKIP_DISK_CHECK=1 SKIP_CREATED_CHECK=1 \
-  SKIP_BACKUP_CHECKS=0 EXPECT_DBS="cmp" DUMP_DIR="$TMP/dumps" \
+  SKIP_BACKUP_CHECKS=0 EXPECT_DBS="aisl" DUMP_DIR="$TMP/dumps" \
   APP_URLS="" CONTENT_CHECKS="" \
   LATENCY_PROBES="" LATENCY_PUSH_ENABLED=0 \
   CHECK_CMP_CALLBACKS=0 CHECK_AISL_Q=0 \
@@ -61,7 +61,7 @@ run_healthcheck() {
 export STUB_MAIL
 # Fresh dump artifact so the (real) dump-freshness check passes.
 mkdir -p "$TMP/dumps"
-touch "$TMP/dumps/cmp-$(date -u '+%Y%m%dT%H%M').dump.gz"
+touch "$TMP/dumps/aisl-$(date -u '+%Y%m%dT%H%M').dump.gz"
 
 # --- Scenario A (the false page): last success 30 min old, nothing wrong.
 date -u -d '30 minutes ago' '+%Y-%m-%dT%H:%M:%SZ' > "$TMP/state-shipper/last-success-pg-shared"

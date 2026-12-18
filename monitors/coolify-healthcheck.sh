@@ -86,7 +86,15 @@ LOG_FILE="${LOG_FILE:-/var/log/coolify-healthcheck.log}"
 
 # --- backup freshness / disk (t1146u–t1153u; Contabo .dump.gz path, not parquet) ---
 DUMP_DIR="${DUMP_DIR:-/var/backups/coolify-postgres}"
-EXPECT_DBS="${EXPECT_DBS:-cmp aisl website relay}"
+EXPECT_DBS="${EXPECT_DBS:-aisl website relay}"
+# Databases that were dropped on purpose and must no longer be expected, even
+# when an older env file still lists them in EXPECT_DBS. A retired DB is never
+# evaluated; its old dump-<db> FAIL closes through the normal mark_ok path
+# (one RECOVERED after INCIDENT_GREEN_SEC) instead of being pruned silently.
+# cmp: Course Management Platform retired 2026-12-12; final archive
+# coolify/postgres-archive/pg-shared/cmp/2026/12/cmp-final-20261214T070408Z.dump.gz,
+# then the cmp DB was dropped from pg-shared (2026-12-14 ~07:05Z, intake e0a31656).
+RETIRED_DUMP_DBS="${RETIRED_DUMP_DBS-cmp}"   # explicit empty = none retired
 # Nightly dump at 02:30 Berlin → stale if newest artifact older than ~36h
 DUMP_STALE_SECONDS="${DUMP_STALE_SECONDS:-129600}"
 WAL_STATE_DIR="${WAL_SHIPPER_STATE_DIR:-/var/lib/coolify-wal-shipper}"
@@ -953,10 +961,23 @@ check_disk() {
   mark_ok "$name"
 }
 
+dump_db_retired() {
+  # $1=db -> 0 when listed in RETIRED_DUMP_DBS
+  [[ " ${RETIRED_DUMP_DBS:-} " == *" $1 "* ]]
+}
+
 check_dump_freshness() {
   local db f mtime age name
   local now; now="$(date +%s)"
+  for db in $RETIRED_DUMP_DBS; do
+    name="dump-${db}"
+    # Only a check with history needs closing; a never-seen retired DB is silent.
+    [[ -f "${STATE_DIR}/${name}.state" ]] || continue
+    log "RETIRED check=${name}: db=${db} is retired (RETIRED_DUMP_DBS); no nightly dump is expected"
+    mark_ok "$name"
+  done
   for db in $EXPECT_DBS; do
+    dump_db_retired "$db" && continue
     name="dump-${db}"
     f="$(ls -1t "$DUMP_DIR"/${db}-*.dump.gz 2>/dev/null | head -1 || true)"
     if [[ -z "$f" || ! -f "$f" ]]; then
@@ -1586,6 +1607,11 @@ prune_stale_checks() {
       [[ -n "$db" ]] && valid_checks["dump-${db}"]=1
     done
   fi
+  # Retired dump checks keep their state so the RECOVERED close is not lost
+  # to pruning before INCIDENT_GREEN_SEC of green has elapsed.
+  for db in ${RETIRED_DUMP_DBS:-}; do
+    [[ -n "$db" ]] && valid_checks["dump-${db}"]=1
+  done
   if [[ -n "${WAL_STACKS:-}" ]]; then
     for stack in $WAL_STACKS; do
       [[ -n "$stack" ]] && valid_checks["wal-${stack}"]=1
