@@ -1,16 +1,18 @@
 #!/usr/bin/env bash
 # Scheduled health monitor + auto-recovery for self-hosted GitHub Actions
-# runners on contabo-ci and Hetzner (RMTHZ).
+# runners on contabo-ci, contabo-obs and Hetzner (RMTHZ).
 #
 # Runs on HETZNER (RMTHZ) as a user cron job every 5 minutes (see
 # install-gha-runner-monitor.sh). Never runs on contabo-ci so a dead
 # contabo-ci host still gets paged from Hetzner.
 #
 # What it checks:
-#   1. SSH reachability to contabo-ci (RUNNER_CONTABO_HOST).
-#   2. Systemd status of every actions.runner.*.service on contabo-ci and
-#      Hetzner. Any inactive/failed runner triggers a loud FAIL alert and
-#      (when AUTO_RECOVER=1, default) automatic `systemctl start <unit>`.
+#   1. SSH reachability to every remote runner host (RUNNER_SSH_TARGETS).
+#   2. Systemd status of every runner unit (RUNNER_UNIT_PATTERNS:
+#      actions.runner.*.service and the ci-runner@<slot>.service template
+#      instances used on contabo-ci) on each host. Any inactive/failed runner
+#      triggers a loud FAIL alert and (when AUTO_RECOVER=1, default)
+#      automatic `systemctl start <unit>`.
 #   3. Root disk usage on contabo-ci and Hetzner: FAIL when used > 85%
 #      (DISK_MAX_USED_PCT, default 85, i.e. < 15% free); RECOVERED only at
 #      <= DISK_RECOVER_USED_PCT (default 80) — hysteresis.
@@ -47,9 +49,21 @@ log() { printf '%s %s\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "$*"; }
 STATE_DIR="${STATE_DIR:-$HOME/.local/state/gha-runner-monitor}"
 LOCK_FILE="${LOCK_FILE:-$HOME/.local/state/gha-runner-monitor.lock}"
 
-RUNNER_CONTABO_HOST="${RUNNER_CONTABO_HOST:-alexey@62.171.137.73}"
-RUNNER_HOSTS="${RUNNER_HOSTS:-hetzner contabo-ci}"
-RUNNER_BASE_DIR="${RUNNER_BASE_DIR:-/home/gha-runner/runners}"
+# Host name -> SSH target for every remote runner host ("hetzner" is local).
+# 2026-12-16: contabo-ci moved to 169.58.119.163 (former contabo-a; 34
+# ci-runner@ slots under /home/ciagent/runners); the old CI box 62.171.137.73
+# is now contabo-obs and still runs actions.runner.* units (intake 96fdca46).
+# RUNNER_CONTABO_HOST (legacy, single host) still overrides contabo-ci.
+RUNNER_SSH_TARGETS="${RUNNER_SSH_TARGETS:-contabo-ci=contabo-ci contabo-obs=alexey@62.171.137.73}"
+RUNNER_CONTABO_HOST="${RUNNER_CONTABO_HOST:-}"
+RUNNER_HOSTS="${RUNNER_HOSTS:-hetzner contabo-ci contabo-obs}"
+# Space-separated runner roots; each <root>/*/.runner is one registered runner.
+RUNNER_BASE_DIR="${RUNNER_BASE_DIR:-/home/gha-runner/runners /home/ciagent/runners}"
+# Unit globs that count as runner services. Template instances (ci-runner@x)
+# are found from loaded units and enabled .wants/ links, so a stopped but
+# enabled slot is still seen.
+RUNNER_UNIT_PATTERNS="${RUNNER_UNIT_PATTERNS:-actions.runner.*.service ci-runner@*.service}"
+RUNNER_SYSTEMD_DIR="${RUNNER_SYSTEMD_DIR:-/etc/systemd/system}"
 SSH_TIMEOUT="${SSH_TIMEOUT:-15}"
 
 DISK_MAX_USED_PCT="${DISK_MAX_USED_PCT:-85}"
@@ -211,13 +225,27 @@ ${detail}"
   fi
 }
 
+ssh_target_for() {
+  # $1=host name -> SSH target from RUNNER_SSH_TARGETS (default: the name).
+  local host="$1" pair
+  if [[ "$host" == "contabo-ci" && -n "$RUNNER_CONTABO_HOST" ]]; then
+    echo "$RUNNER_CONTABO_HOST"; return
+  fi
+  for pair in $RUNNER_SSH_TARGETS; do
+    if [[ "${pair%%=*}" == "$host" && "$pair" == *=* ]]; then
+      echo "${pair#*=}"; return
+    fi
+  done
+  echo "$host"
+}
+
 run_on_host() {
-  # $1=host ("hetzner" | "contabo-ci") $2=cmd
+  # $1=host ("hetzner" | a RUNNER_SSH_TARGETS name) $2=cmd
   local host="$1" cmd="$2"
   if [[ "$host" == "hetzner" ]]; then
     bash -c "$cmd" </dev/null
   else
-    timeout "$SSH_TIMEOUT" "$SSH_BIN" -n -o BatchMode=yes -o ConnectTimeout=10 "$RUNNER_CONTABO_HOST" "$cmd"
+    timeout "$SSH_TIMEOUT" "$SSH_BIN" -n -o BatchMode=yes -o ConnectTimeout=10 "$(ssh_target_for "$host")" "$cmd"
   fi
 }
 
@@ -227,10 +255,20 @@ check_host_systemd_and_disk() {
   local sysd_key="runner-systemd-${host}"
   local disk_key="runner-disk-${host}"
 
-  local probe_cmd
+  local probe_cmd pat list_units=""
+  local -a unit_pats=()
+  # read -a does not glob-expand, so patterns never match local files.
+  read -r -a unit_pats <<< "$RUNNER_UNIT_PATTERNS"
+  for pat in "${unit_pats[@]}"; do
+    list_units+="${SYSTEMCTL_BIN} list-unit-files --no-legend '${pat}' | awk '{print \$1}'
+${SYSTEMCTL_BIN} list-units --all --no-legend --plain '${pat}' | awk '{print \$1}'
+for w in ${RUNNER_SYSTEMD_DIR}/*.wants/${pat}; do if [ -e \"\$w\" ]; then basename \"\$w\"; fi; done
+"
+  done
   probe_cmd="set -e
 printf 'DISK_PCT=%s\n' \"\$(${DF_BIN} -P / | awk 'NR==2 {gsub(/%/,\"\",\$5); print \$5}')\"
-${SYSTEMCTL_BIN} list-unit-files --no-legend 'actions.runner.*.service' | awk '{print \$1}' | while read -r u; do
+{
+${list_units}} | grep -v '@\.service\$' | sort -u | while read -r u; do
   [ -n \"\$u\" ] || continue
   st=\"\$(${SYSTEMCTL_BIN} show -p ActiveState,SubState,UnitFileState \"\$u\" | tr '\n' ' ')\"
   printf 'UNIT %s %s\n' \"\$u\" \"\$st\"
@@ -292,8 +330,8 @@ ${out}" || true
   done <<< "$out"
 
   if [[ "$total_units" -eq 0 ]]; then
-    log "FAIL check=${sysd_key}: 0 actions.runner.*.service units found on ${host}"
-    send_alert "$sysd_key" "FAIL" "No actions.runner.*.service units found on ${host}." || true
+    log "FAIL check=${sysd_key}: 0 runner units (${RUNNER_UNIT_PATTERNS}) found on ${host}"
+    send_alert "$sysd_key" "FAIL" "No runner units (${RUNNER_UNIT_PATTERNS}) found on ${host}." || true
     FAILED=1
   elif [[ "${#bad_units[@]}" -gt 0 ]]; then
     local detail
@@ -320,7 +358,9 @@ discover_inventory() {
     return 0
   fi
   local host inv_cmd
-  inv_cmd="sudo -n bash -c 'shopt -s nullglob; for f in ${RUNNER_BASE_DIR}/*/.runner; do jq -r \"[.agentName, .gitHubUrl] | @tsv\" \"\$f\"; done'"
+  local base_globs="" base
+  for base in $RUNNER_BASE_DIR; do base_globs+="${base}/*/.runner "; done
+  inv_cmd="sudo -n bash -c 'shopt -s nullglob; for f in ${base_globs}; do jq -r \"[.agentName, .gitHubUrl] | @tsv\" \"\$f\"; done'"
   for host in $RUNNER_HOSTS; do
     local out rc=0
     out="$(run_on_host "$host" "$inv_cmd" 2>/dev/null)" || rc=$?

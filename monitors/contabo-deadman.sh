@@ -3,7 +3,7 @@
 #
 # Runs on HETZNER (or any off-Contabo operator box) as a user cron job
 # (see contabo-deadman.cron) — never on the Contabo hosts it watches.
-# This is the monitor of last resort: if both Contabo nodes go dark, the
+# This is the monitor of last resort: if the Contabo nodes go dark, the
 # on-node healthchecks die with them, and THIS script is what pages humans.
 #
 # What it checks:
@@ -68,8 +68,14 @@ split_url_rest() {
 STATE_DIR="${STATE_DIR:-$HOME/.local/state/contabo-deadman}"
 LOCK_FILE="${LOCK_FILE:-$HOME/.local/state/contabo-deadman.lock}"
 LOG_FILE="${LOG_FILE:-$HOME/.local/state/contabo-deadman/cron.log}"
-# Space-separated SSH targets, e.g. "contabo-a contabo-b".
-DEADMAN_HOSTS="${DEADMAN_HOSTS:-contabo-a contabo-b}"
+# Space-separated SSH targets: the hosts that run prod Coolify workloads AND
+# write /var/log/coolify-healthcheck.log (installed by
+# install-coolify-healthcheck.sh). contabo-b: Coolify + pg-shared/pg-relay;
+# contabo-c: website app/worker + pg-website (healthcheck since 2026-12-18).
+# contabo-a was repurposed as contabo-ci (CI runners, no Coolify, no
+# healthcheck log) on 2026-12-16 and must NOT be listed: its runners are
+# watched for their CI role by gha-runner-monitor.sh (intake 96fdca46).
+DEADMAN_HOSTS="${DEADMAN_HOSTS:-contabo-b contabo-c}"
 DEADMAN_SSH_TIMEOUT="${DEADMAN_SSH_TIMEOUT:-10}"
 # Remote healthcheck log; only ALL_OK/CHECKS_FAILED prove a completed run.
 DEADMAN_REMOTE_LOG="${DEADMAN_REMOTE_LOG:-/var/log/coolify-healthcheck.log}"

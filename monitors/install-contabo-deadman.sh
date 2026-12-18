@@ -44,7 +44,8 @@ bash -n "$SCRIPT" && bash -n "$DIGEST_SCRIPT" \
   && echo SYNTAX_OK
 
 echo "== ssh reachability (BatchMode) =="
-for h in contabo-a contabo-b; do
+# Same hosts the dead-man checks (DEADMAN_HOSTS default in contabo-deadman.sh).
+for h in ${DEADMAN_HOSTS:-contabo-b contabo-c}; do
   if ssh -o BatchMode=yes -o ConnectTimeout=10 "$h" 'echo ok' 2>/dev/null | grep -q ok; then
     echo "ssh $h: OK"
   else

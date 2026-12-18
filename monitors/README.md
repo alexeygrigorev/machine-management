@@ -225,7 +225,8 @@ Test: `bash monitors/tests/test-coolify-proxy-networks.sh`
 | Host | Role | Required env skips |
 |------|------|--------------------|
 | **contabo-b** `.141` | data node: Postgres, nightly `.dump.gz`, WAL shipper; sole on-node public HTTP/content pager | public checks **ON** (`SKIP_PUBLIC_HTTP_CHECKS=0`); backup checks **ON** (`SKIP_BACKUP_CHECKS` unset/0); `WAL_STACKS="pg-shared pg-relay"` |
-| **contabo-a** `.163` | Coolify CP + obs (VictoriaMetrics/Logs) + website worker host | **`SKIP_PUBLIC_HTTP_CHECKS=1`** prevents duplicate public pages. **`SKIP_BACKUP_CHECKS=1`** mandatory — dumps/WAL markers are not local (t1146u checks + t1209u false-FAIL storm). Prefer `SKIP_PG_SHARED=1` / `SKIP_PG_RELAY=1` when PG is docker-only on `.141`. **`CHECK_WEBSITE_WORKER=1`** mandatory — the singleton `website-production-worker` lives here; contabo-b leaves it `0` (SKIPs, never pages). |
+| **contabo-c** `161.97.85.10` (WG `10.100.0.4`) | website app + singleton worker, `pg-website` primary (slot `website_b_standby`), qna-relay. Healthcheck installed 2026-12-18 (intake 96fdca46) | `SKIP_PG_SHARED=1`, `SKIP_PG_RELAY=1`, `SKIP_BACKUP_CHECKS=1` (pg-website WAL ships via `dtc-website-backup`), `SKIP_PUBLIC_HTTP_CHECKS=1`, `LATENCY_PROBES=` (empty). `CHECK_WEBSITE_WORKER=1` + `CONTENT_CHECKS` `website-worker=http://10.100.0.4:18981/::ok`; `SLOT_CHECK_CONTAINER=pg-website SLOT_CHECKS=website_b_standby`. Mail: `/etc/relay-monitors.toml` + `/opt/relay-cli-tools` datamailer and `/etc/msmtprc` (alerts SES) copied from contabo-b. |
+| ~~contabo-a~~ `.163` — **retired 2026-12-16, now contabo-ci** (CI runners, no Coolify, no healthcheck cron). Not a dead-man host; its 34 `ci-runner@` slots are watched by `gha-runner-monitor.sh`. Historical role: | Coolify CP + obs (VictoriaMetrics/Logs) + website worker host | **`SKIP_PUBLIC_HTTP_CHECKS=1`** prevents duplicate public pages. **`SKIP_BACKUP_CHECKS=1`** mandatory — dumps/WAL markers are not local (t1146u checks + t1209u false-FAIL storm). Prefer `SKIP_PG_SHARED=1` / `SKIP_PG_RELAY=1` when PG is docker-only on `.141`. **`CHECK_WEBSITE_WORKER=1`** mandatory — the singleton `website-production-worker` lives here; contabo-b leaves it `0` (SKIPs, never pages). |
 
 `install-coolify-healthcheck.sh` never overwrites an existing `/etc/coolify-healthcheck.env`. After install on **contabo-a**, confirm `SKIP_BACKUP_CHECKS=1` is set before enabling mail alerts.
 
@@ -420,8 +421,11 @@ Install: `./monitors/install-relay-pg-dns-watchdog.sh contabo-b`
 ## Independent off-Contabo dead-man
 
 Hetzner user cron runs the stable `/usr/local/sbin/contabo-deadman.sh` copy
-every minute. It checks both nodes over SSH plus public content from outside
-Contabo. Public endpoints must return HTTP 200 and any configured marker must
+every minute. It checks the Coolify prod nodes over SSH (`DEADMAN_HOSTS`,
+default `contabo-b contabo-c`; each must write `/var/log/coolify-healthcheck.log`)
+plus public content from outside Contabo. contabo-a was dropped on 2026-12-18
+(intake 96fdca46): it became contabo-ci and its stale log kept the `contabo`
+incident open with hourly false `[OUTAGE]` escalations. Public endpoints must return HTTP 200 and any configured marker must
 match. A continuous failure is kept pending for 120 seconds before this
 non-LLM path sends a direct mail to `dev@dtcdev.click`; node reachability and
 check freshness failures still page immediately. SSH has an overall deadline,

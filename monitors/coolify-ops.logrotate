@@ -1,4 +1,8 @@
 /var/log/coolify-healthcheck.log /var/log/coolify-proxy-networks.log /var/log/relay-pg-dns-watchdog.log {
+    # Ubuntu /var/log is root:syslog 0775; without su, `logrotate -d` on this
+    # snippet exits non-zero and aborts install-coolify-healthcheck.sh
+    # (same user/group as the global `su root adm` in /etc/logrotate.conf).
+    su root adm
     daily
     rotate 14
     compress

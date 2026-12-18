@@ -323,6 +323,75 @@ STUB_MAIL_LOG="$MAIL5" STUB_RECOVER_LOG="$REC5" STUB_GH_FAIL=1 run_mon "$S5" >/d
 assert_eq "gh API failure exits 1" "$rc" "1"
 assert_contains "gh API failure alerts loudly" "$(cat "$MAIL5")" "FAIL (runner-gh-api)"
 
+# ---- Test 5b: contabo-ci ci-runner@ template instances (intake 96fdca46) ----
+# Loaded instances come from list-units; a stopped+GC'd but enabled slot is
+# found via its .wants/ link and must FAIL + auto-start, never be skipped.
+cat > "${STUB_BIN}/systemctl-ci" <<'STUB'
+#!/usr/bin/env bash
+case "$1" in
+  list-unit-files)
+    [[ "$*" == *"ci-runner@"* ]] && echo "ci-runner@.service indirect enabled"
+    ;;
+  list-units)
+    if [[ "$*" == *"ci-runner@"* ]]; then
+      echo "ci-runner@hub-1.service loaded active running ci-runner@hub-1.service"
+      echo "ci-runner@lms-1.service loaded active running ci-runner@lms-1.service"
+    fi
+    ;;
+  show)
+    if [[ "$*" == *"${STUB_DEAD_UNIT:-none}"* ]]; then
+      printf 'ActiveState=inactive\nSubState=dead\nUnitFileState=enabled\n'
+    else
+      printf 'ActiveState=active\nSubState=running\nUnitFileState=enabled\n'
+    fi
+    ;;
+  start) echo "STARTED $2" >> "${STUB_RECOVER_LOG}" ;;
+esac
+STUB
+chmod +x "${STUB_BIN}/systemctl-ci"
+SDIR="${TMP}/systemd"; mkdir -p "${SDIR}/multi-user.target.wants"
+for slot in hub-1 lms-1 dk-1; do : > "${SDIR}/multi-user.target.wants/ci-runner@${slot}.service"; done
+S5B="${TMP}/s5b"; mkdir -p "$S5B"
+MAIL5B="${TMP}/mail5b.log"; : > "$MAIL5B"
+REC5B="${TMP}/rec5b.log"; : > "$REC5B"
+rc=0
+out="$(STUB_MAIL_LOG="$MAIL5B" STUB_RECOVER_LOG="$REC5B" STUB_DEAD_UNIT=ci-runner@dk-1 \
+  run_mon "$S5B" SYSTEMCTL_BIN="${STUB_BIN}/systemctl-ci" RUNNER_SYSTEMD_DIR="$SDIR" 2>&1)" || rc=$?
+assert_eq "dead ci-runner slot exits 1" "$rc" "1"
+assert_contains "dead ci-runner slot found via .wants" "$out" "1/3 runner units unhealthy on hetzner"
+assert_contains "dead ci-runner slot alert names unit" "$(cat "$MAIL5B")" "ci-runner@dk-1.service (active=inactive"
+assert_contains "dead ci-runner slot auto-started" "$(cat "$REC5B")" "STARTED ci-runner@dk-1.service"
+assert_eq "template unit itself is not counted" "$(grep -c 'ci-runner@\.service' "$MAIL5B" || true)" "0"
+rc=0
+out="$(STUB_MAIL_LOG="$MAIL5B" STUB_RECOVER_LOG="$REC5B" \
+  run_mon "$S5B" SYSTEMCTL_BIN="${STUB_BIN}/systemctl-ci" RUNNER_SYSTEMD_DIR="$SDIR" 2>&1)" || rc=$?
+assert_eq "all ci-runner slots green exits 0" "$rc" "0"
+assert_contains "all 3 ci-runner slots counted" "$out" "all 3 runner services active/running on hetzner"
+
+# ---- Test 5c: per-host SSH targets (contabo-ci moved; contabo-obs = old box) ----
+cat > "${STUB_BIN}/ssh-rec" <<'STUB'
+#!/usr/bin/env bash
+# Record the SSH target (the arg before the remote command), run it locally.
+args=("$@"); n=${#args[@]}
+echo "${args[$((n-2))]}" >> "${STUB_SSH_LOG}"
+bash -c "${args[$((n-1))]}" </dev/null
+STUB
+chmod +x "${STUB_BIN}/ssh-rec"
+S5C="${TMP}/s5c"; mkdir -p "$S5C"
+SSHLOG="${TMP}/ssh5c.log"; : > "$SSHLOG"
+rc=0
+STUB_SSH_LOG="$SSHLOG" STUB_MAIL_LOG="${TMP}/mail5c.log" STUB_RECOVER_LOG="${TMP}/rec5c.log" \
+  run_mon "$S5C" RUNNER_HOSTS="contabo-ci contabo-obs" SSH_BIN="${STUB_BIN}/ssh-rec" \
+  SYSTEMCTL_BIN="${STUB_BIN}/systemctl-ci" RUNNER_SYSTEMD_DIR="$SDIR" >/dev/null 2>&1 || rc=$?
+assert_eq "multi-host run exits 0" "$rc" "0"
+assert_contains "contabo-ci uses its own SSH alias" "$(cat "$SSHLOG")" "contabo-ci"
+assert_contains "contabo-obs uses the old CI box address" "$(cat "$SSHLOG")" "alexey@62.171.137.73"
+: > "$SSHLOG"
+STUB_SSH_LOG="$SSHLOG" STUB_MAIL_LOG="${TMP}/mail5c.log" STUB_RECOVER_LOG="${TMP}/rec5c.log" \
+  run_mon "$S5C" RUNNER_HOSTS="contabo-ci" RUNNER_CONTABO_HOST="legacy@10.0.0.9" SSH_BIN="${STUB_BIN}/ssh-rec" \
+  SYSTEMCTL_BIN="${STUB_BIN}/systemctl-ci" RUNNER_SYSTEMD_DIR="$SDIR" >/dev/null 2>&1 || true
+assert_eq "legacy RUNNER_CONTABO_HOST still overrides contabo-ci" "$(sort -u "$SSHLOG")" "legacy@10.0.0.9"
+
 # ---- Test 6: Cleanup script cleans idle stale files, skips busy runner ----
 RBASE="${TMP}/runners"
 mkdir -p "${RBASE}/idle-1/_work/_temp" "${RBASE}/idle-1/_diag" "${RBASE}/busy-1/_work/_temp"
