@@ -70,6 +70,8 @@ if [[ -n "$_RELAY_LIB" && -r "$_RELAY_LIB" ]]; then
 fi
 
 ERRORS=()
+WARNINGS=()
+warn() { log "WARN: $*"; WARNINGS+=("$*"); }
 FAILED=0
 
 log() { printf '%s %s\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "$*"; }
@@ -136,6 +138,9 @@ map_flat() { # $1 = staging dir, $2 = mode (dump|base|cp), $3 = cp host id
       dump)
         if [[ "$base" =~ ^(.+)-(pg-(shared|relay|umami))-([0-9]{4})([0-9]{2})([0-9]{2})T[0-9]{4,6}[+-][0-9]{4}\.dump(\.gz)?$ ]]; then
           dest_dir="coolify/postgres/${BASH_REMATCH[2]}/${BASH_REMATCH[1]}/${BASH_REMATCH[4]}/${BASH_REMATCH[5]}/${BASH_REMATCH[6]}"
+        elif [[ "$base" =~ ^website-premig-[0-9]{8}T[0-9]{6}Z\.dump(\.gz)?$ ]]; then
+          # one-off pre-migration snapshot, outside the daily dump naming; not mirrored
+          log "skip one-off snapshot: $base"; continue
         else
           err "unmatched dump filename: $base"; continue
         fi
@@ -232,11 +237,18 @@ fi
 for spec in "${CP_A_HOST}:${CP_A_HOST_ID}" "${CP_B_HOST}:${CP_B_HOST_ID}"; do
   host="${spec%%:*}" host_id="${spec##*:}"
   CP_STAGE="$(stage_dir "cp-$host_id")"
-  if rsync -a --timeout=900 --include='*.dump.gz' --include='*.tar.gz.gpg' --include='*.json' \
-      --exclude='*' "${host}:/var/backups/coolify-cp/" "$CP_STAGE/"; then
-    log "rsync ok control-plane ${host_id} ($(find "${CP_STAGE%/}/" -type f | wc -l) staged)"
+  cp_rc=0
+  rsync -a --timeout=900 --include='*.dump.gz' --include='*.tar.gz.gpg' --include='*.json' \
+      --exclude='*' "${host}:/var/backups/coolify-cp/" "$CP_STAGE/" || cp_rc=$?
+  cp_staged="$(find "${CP_STAGE%/}/" -type f | wc -l)"
+  if [[ "$cp_rc" -eq 0 ]]; then
+    log "rsync ok control-plane ${host_id} (${cp_staged} staged)"
+  elif [[ "$cp_rc" -eq 23 || "$cp_rc" -eq 24 ]] && [[ "$cp_staged" -gt 0 ]]; then
+    # Partial transfer (unreadable/vanished files): the readable files are staged
+    # and mapped below. Do not fail the whole mirror / stale the marker for it.
+    warn "rsync partial for control-plane ${host_id} (rc=${cp_rc}, ${cp_staged} staged); some remote files unreadable"
   else
-    err "rsync failed for control-plane ${host_id}"
+    err "rsync failed for control-plane ${host_id} (rc=${cp_rc})"
   fi
   map_flat "$CP_STAGE" cp "$host_id"
 done
@@ -285,4 +297,4 @@ find "$STORAGEBOX_ROOT" -type d -exec chmod 700 {} + 2>/dev/null || true
 find "$STORAGEBOX_ROOT" -type f -exec chmod 600 {} + 2>/dev/null || true
 
 date -u '+%Y-%m-%dT%H:%M:%SZ' > "$STORAGEBOX_ROOT/s3/.last-sync"
-log "ALL_DONE contabo-direct mirror + edge-tls + prune"
+[[ "${#WARNINGS[@]}" -eq 0 ]] && log "ALL_DONE contabo-direct mirror + edge-tls + prune" || log "ALL_DONE contabo-direct mirror + edge-tls + prune (${#WARNINGS[@]} warning(s))"

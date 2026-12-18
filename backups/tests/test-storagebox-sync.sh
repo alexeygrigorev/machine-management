@@ -80,6 +80,12 @@ if [[ "${FAIL_RSYNC_A:-0}" == "1" && "$*" == *"contabo-a:/var/backups/coolify-po
   echo "rsync: simulated contabo-a failure" >&2
   exit 23
 fi
+if [[ "$*" == *"contabo-a:/var/backups/coolify-cp/"* && "${CP_RSYNC_RC:-0}" != "0" ]]; then
+  d="${*: -1}"
+  [[ "${CP_STAGE_FILES:-1}" == "1" ]] && printf 'cp-json' > "${d%/}/coolify-deploy-inputs-contabo-a-163-20261215T0330+0100.json"
+  echo "rsync: [sender] send_files failed to open x: Permission denied (13)" >&2
+  exit "$CP_RSYNC_RC"
+fi
 # Populate staged dumps per origin to test symlinked staging traversal:
 # contabo-b -> pg-shared, contabo-a -> pg-umami (real gzip: the archive gzip -t's it).
 dest="${*: -1}"
@@ -87,6 +93,7 @@ if [[ "$*" == *"contabo-b:/var/backups/coolify-postgres/"* ]]; then
   printf 'hello-dump' > "${dest%/}/website-pg-shared-20261208T0230+0100.dump.gz"
 elif [[ "$*" == *"contabo-a:/var/backups/coolify-postgres/"* ]]; then
   printf 'umami-dump' | gzip -c > "${dest%/}/umami-pg-umami-20261211T0230+0100.dump.gz"
+  [[ "${WITH_PREMIG:-0}" == "1" ]] && printf 'x' > "${dest%/}/website-premig-20261214T155119Z.dump.gz"
 fi
 exit 0
 EOF
@@ -189,6 +196,29 @@ if MONTH=2026/12 S3_WRITER_ENV="$TMP/no-such.env" bash "$ARCHIVE" >"$TMP/t7a.out
   fi
 else
   fail "T7 monthly archive run failed"; cat "$TMP/t7a.out" "$TMP/t7b.out" 2>/dev/null
+fi
+
+# T8: CP rsync partial (rc 23, files staged) + one-off premig dump -> WARN, run succeeds, marker written
+: > "$MAILBOX"; rm -f "$TMP/sb/s3/.last-sync"
+if CP_RSYNC_RC=23 WITH_PREMIG=1 bash "$SYNC" >"$TMP/t8.out" 2>&1 \
+  && grep -q "WARN: rsync partial for control-plane contabo-a-163 (rc=23" "$TMP/t8.out" \
+  && grep -q "skip one-off snapshot: website-premig-20261214T155119Z.dump.gz" "$TMP/t8.out" \
+  && ! grep -q "ERROR" "$TMP/t8.out" \
+  && [[ -f "$TMP/sb/s3/.last-sync" ]] && [[ ! -s "$MAILBOX" ]]; then
+  pass "T8 partial CP rsync + premig dump no longer fail the mirror"
+else
+  fail "T8 partial CP rsync assertions failed"; cat "$TMP/t8.out"; cat "$MAILBOX"
+fi
+
+# T9: CP rsync rc 23 with nothing staged, or other rc -> still a failure
+rm -rf "$TMP"/staging/cp-contabo-a-163
+: > "$MAILBOX"
+if CP_RSYNC_RC=23 CP_STAGE_FILES=0 bash "$SYNC" >"$TMP/t9.out" 2>&1; then
+  fail "T9 expected failure when CP rsync stages nothing"
+elif grep -q "ERROR: rsync failed for control-plane contabo-a-163 (rc=23)" "$TMP/t9.out"; then
+  pass "T9 CP rsync with nothing staged still fails"
+else
+  fail "T9 assertions failed"; cat "$TMP/t9.out"
 fi
 
 echo "=== $PASS passed, $FAILN failed ==="

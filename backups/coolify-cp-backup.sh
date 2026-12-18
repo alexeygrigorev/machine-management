@@ -84,6 +84,14 @@ done
 chmod 600 "$GPG_PASSPHRASE_FILE" 2>/dev/null || true
 
 mkdir -p "$DUMP_DIR"
+# Artifacts must stay readable by the Storagebox mirror's non-root ssh user
+# (rsync pull). A manual run from a 077-umask root shell wrote 0600 files on
+# 2026-12-16 and broke the mirror; normalize on exit regardless of umask.
+umask 022
+publish_perms() {
+  find "$DUMP_DIR" -maxdepth 1 -type f \( -name 'coolify-db-*.dump.gz' -o -name 'coolify-cp-bundle-*.tar.gz.gpg' \
+    -o -name 'coolify-deploy-inputs-*.json' \) -exec chmod 0644 {} + 2>/dev/null || true
+}
 exec 9>"$LOCK_FILE"
 flock -n 9 || fail "another CP backup run is in progress (lock: $LOCK_FILE)"
 
@@ -227,6 +235,8 @@ if [[ -f "$BUNDLE_PLAIN" ]]; then
   fi
 fi
 rm -rf "$STAGE"; trap - EXIT
+
+publish_perms
 
 # Local prune: keep newest LOCAL_KEEP_DAYS of local copies only.
 find "$DUMP_DIR" -maxdepth 1 \( -name '*.dump.gz' -o -name '*.tar.gz.gpg' -o -name 'coolify-deploy-inputs-*.json' \) -mtime "+${LOCAL_KEEP_DAYS}" -delete 2>/dev/null || true
