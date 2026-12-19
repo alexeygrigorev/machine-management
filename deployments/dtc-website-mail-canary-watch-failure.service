@@ -1,0 +1,6 @@
+[Unit]
+Description=Report a failed DTC website mail canary watcher dispatch
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -c "printf 'To: dev@dtcdev.click\\nFrom: DTC Alerts <alerts@dtcdev.click>\\nSubject: [infra] DTC website mail canary watcher dispatch failed\\n\\nThe 15-minute watcher of the production mail canary could not be dispatched; a broken mail path would go unreported until it runs. Inspect journalctl --user -u dtc-website-mail-canary-watch.service on the operator host, or run it at once: gh workflow run mail-canary-watch.yml --repo DataTalksClub/website --ref main -f drill=false\\n' | ssh -o BatchMode=yes -o ConnectTimeout=10 contabo-a sudo msmtp -a alerts dev@dtcdev.click"

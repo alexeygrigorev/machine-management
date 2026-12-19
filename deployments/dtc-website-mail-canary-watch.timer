@@ -1,0 +1,12 @@
+[Unit]
+Description=Read the DTC website production mail canary every 15 minutes
+
+[Timer]
+# Minutes 11, 26, 41 and 56: the workflow's own cron minutes, clear of the
+# release timer (07, 37) and the content sync (03/10).
+OnCalendar=*-*-* *:11/15:00
+AccuracySec=30s
+Persistent=false
+
+[Install]
+WantedBy=timers.target
