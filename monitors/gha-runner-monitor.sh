@@ -65,6 +65,10 @@ RUNNER_BASE_DIR="${RUNNER_BASE_DIR:-/home/gha-runner/runners /home/ciagent/runne
 RUNNER_UNIT_PATTERNS="${RUNNER_UNIT_PATTERNS:-actions.runner.*.service ci-runner@*.service}"
 RUNNER_SYSTEMD_DIR="${RUNNER_SYSTEMD_DIR:-/etc/systemd/system}"
 SSH_TIMEOUT="${SSH_TIMEOUT:-15}"
+# ssh attempts per probe when ssh exits 255 (e.g. sshd MaxStartups drop), with
+# linear backoff SSH_RETRY_BASE_SEC * attempt (5 s, 10 s, ... by default).
+SSH_ATTEMPTS="${SSH_ATTEMPTS:-4}"
+SSH_RETRY_BASE_SEC="${SSH_RETRY_BASE_SEC:-5}"
 
 DISK_MAX_USED_PCT="${DISK_MAX_USED_PCT:-85}"
 # Hysteresis: a disk FAIL only recovers once usage drops to <= this value,
@@ -245,7 +249,24 @@ run_on_host() {
   if [[ "$host" == "hetzner" ]]; then
     bash -c "$cmd" </dev/null
   else
-    timeout "$SSH_TIMEOUT" "$SSH_BIN" -n -o BatchMode=yes -o ConnectTimeout=10 "$(ssh_target_for "$host")" "$cmd"
+    # sshd on the public contabo hosts sheds unauthenticated connections at
+    # random once MaxStartups (default 10:30:100) is hit by internet scanners;
+    # ssh then exits 255 ("Connection closed by ... port 22"). That is
+    # transient, so retry only rc=255 with backoff. Remote command failures
+    # (rc != 255) are never retried.
+    local target attempt=1 rc=0 delay
+    target="$(ssh_target_for "$host")"
+    while :; do
+      rc=0
+      timeout "$SSH_TIMEOUT" "$SSH_BIN" -n -o BatchMode=yes -o ConnectTimeout=10 "$target" "$cmd" || rc=$?
+      if [[ "$rc" -ne 255 || "$attempt" -ge "$SSH_ATTEMPTS" ]]; then
+        return "$rc"
+      fi
+      delay=$(( SSH_RETRY_BASE_SEC * attempt ))
+      log "WARN: ssh to ${host} rc=255 (attempt ${attempt}/${SSH_ATTEMPTS}), retrying in ${delay}s"
+      sleep "$delay"
+      attempt=$(( attempt + 1 ))
+    done
   fi
 }
 

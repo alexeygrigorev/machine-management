@@ -392,6 +392,32 @@ STUB_SSH_LOG="$SSHLOG" STUB_MAIL_LOG="${TMP}/mail5c.log" STUB_RECOVER_LOG="${TMP
   SYSTEMCTL_BIN="${STUB_BIN}/systemctl-ci" RUNNER_SYSTEMD_DIR="$SDIR" >/dev/null 2>&1 || true
 assert_eq "legacy RUNNER_CONTABO_HOST still overrides contabo-ci" "$(sort -u "$SSHLOG")" "legacy@10.0.0.9"
 
+# ---- Test 5d: ssh rc=255 (sshd MaxStartups drop) is retried with backoff ----
+cat > "${STUB_BIN}/ssh-flaky" <<'STUB'
+#!/usr/bin/env bash
+# Exit 255 for the first STUB_FLAKY_FAILS calls, then run the command locally.
+args=("$@"); n=${#args[@]}
+c=$(cat "${STUB_FLAKY_COUNT}" 2>/dev/null || echo 0)
+echo $((c + 1)) > "${STUB_FLAKY_COUNT}"
+if [[ "$c" -lt "${STUB_FLAKY_FAILS}" ]]; then
+  echo "Connection closed by 62.171.137.73 port 22" >&2
+  exit 255
+fi
+bash -c "${args[$((n-1))]}" </dev/null
+STUB
+chmod +x "${STUB_BIN}/ssh-flaky"
+S5D="${TMP}/s5d"; mkdir -p "$S5D"
+echo 0 > "${TMP}/flaky5d.count"
+rc=0
+STUB_FLAKY_COUNT="${TMP}/flaky5d.count" STUB_FLAKY_FAILS=2 STUB_MAIL_LOG="${TMP}/mail5d.log"   STUB_RECOVER_LOG="${TMP}/rec5d.log"   run_mon "$S5D" RUNNER_HOSTS="contabo-obs" SSH_BIN="${STUB_BIN}/ssh-flaky" SSH_RETRY_BASE_SEC=0   SYSTEMCTL_BIN="${STUB_BIN}/systemctl-ci" RUNNER_SYSTEMD_DIR="$SDIR" >/dev/null 2>&1 || rc=$?
+assert_eq "transient ssh 255 is retried: no FAIL, exit 0" "$rc" "0"
+assert_eq "no reachability alert mailed" "$(touch "${TMP}/mail5d.log"; grep -c "runner-host-contabo-obs" "${TMP}/mail5d.log" || true)" "0"
+echo 0 > "${TMP}/flaky5d.count"
+rc=0
+STUB_FLAKY_COUNT="${TMP}/flaky5d.count" STUB_FLAKY_FAILS=99 STUB_MAIL_LOG="${TMP}/mail5d2.log"   STUB_RECOVER_LOG="${TMP}/rec5d.log"   run_mon "${TMP}/s5d2" RUNNER_HOSTS="contabo-obs" SSH_BIN="${STUB_BIN}/ssh-flaky" SSH_RETRY_BASE_SEC=0 SSH_ATTEMPTS=3   SYSTEMCTL_BIN="${STUB_BIN}/systemctl-ci" RUNNER_SYSTEMD_DIR="$SDIR" >/dev/null 2>&1 || rc=$?
+assert_eq "persistent ssh 255 still fails" "$([[ $rc -ne 0 ]] && echo yes || echo no)" "yes"
+assert_eq "persistent failure stops after SSH_ATTEMPTS tries" "$(head -c 1 "${TMP}/flaky5d.count")" "3"
+
 # ---- Test 6: Cleanup script cleans idle stale files, skips busy runner ----
 RBASE="${TMP}/runners"
 mkdir -p "${RBASE}/idle-1/_work/_temp" "${RBASE}/idle-1/_diag" "${RBASE}/busy-1/_work/_temp"
