@@ -3,7 +3,8 @@ http:
     contabo-b-bare-origin:
       entryPoints:
         - https
-      rule: "Host(`169.58.124.141`)"
+      # Traefik strips the IPv6 Host brackets and port before matching.
+      rule: 'Host(`169.58.124.141`) || HostRegexp(`^([0-9a-f]{0,4}:){2,7}[0-9a-f]{0,4}$`)'
       priority: 1
       tls: {}
       # Use the same empty service as Coolify's catchall. The response stays

@@ -58,15 +58,18 @@ a placeholder.
 
 On 2026-12-13, requests addressed to `169.58.124.141` hit Coolify's
 `catchall@file` and triggered `F4_catchall_503_burst`. The
-`contabo-b-bare-origin@file` router gives that exact HTTPS Host its own
-counter and continues to return Coolify's existing 503. Requests for
-unmatched domain names still reach the catchall.
+`contabo-b-bare-origin@file` router gives HTTPS requests addressed to that
+IPv4 host or to an IPv6 literal their own counter and continues to return
+Coolify's existing 503. Requests for unmatched domain names still reach the
+catchall. The observability rules exclude the dedicated bare-origin router
+from `F4_5xx_rate_high`.
 
 Install `edge/traefik/contabo-b-bare-origin.yml` at
 `/data/coolify/proxy/dynamic/contabo-b-bare-origin.yml` on contabo-b. Stage
 the file outside the watched directory and rename it into place on the
-same filesystem. Traefik reloads it through the file provider. Check the
-bare-IP router counter and both public AISL and Relay health endpoints.
+same filesystem. Traefik reloads it through the file provider. Check that
+IPv4 and IPv6 probes increment the bare-IP router counter, and check both
+public AISL and Relay health endpoints.
 To roll back, move the file out of the watched directory.
 
 ## Coolify API for GHA (t1040u)
