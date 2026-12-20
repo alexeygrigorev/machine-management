@@ -12,9 +12,15 @@ fi
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PARSER="${DIGEST_PARSER:-$HERE/contabo-503-digest.py}"
-VM_SSH_HOST="${VM_SSH_HOST:-contabo-a}"
+# 2026-12-15/16 split: VictoriaMetrics runs on contabo-obs (:8428), and the two
+# scraped Coolify Traefik proxies are contabo-b (10.100.0.2:8082) and
+# contabo-ci-2 (10.100.0.5:8082; former contabo-a became contabo-ci without Coolify).
+VM_SSH_HOST="${VM_SSH_HOST:-contabo-obs}"
 VM_SSH_TIMEOUT="${VM_SSH_TIMEOUT:-30}"
+VM_SSH_ATTEMPTS="${VM_SSH_ATTEMPTS:-4}"
+VM_SSH_RETRY_BASE_SEC="${VM_SSH_RETRY_BASE_SEC:-5}"
 VM_API_URL="${VM_API_URL:-http://127.0.0.1:8428}"
+TRAEFIK_HOSTS="${TRAEFIK_HOSTS:-contabo-b contabo-ci-2}"
 STATE_DIR="${STATE_DIR:-$HOME/.local/state/contabo-deadman}"
 LOCK_FILE="${LOCK_FILE:-$STATE_DIR/503-digest.lock}"
 GAP_REPEAT_SEC="${METRICS_GAP_REPEAT_SEC:-3600}"
@@ -29,6 +35,8 @@ MODE="${1:---send}"
 log() { printf '%s %s\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "$*"; }
 [[ "$MODE" == "--send" || "$MODE" == "--dry-run" ]] || { echo "usage: $0 [--send|--dry-run]" >&2; exit 2; }
 [[ "$GAP_REPEAT_SEC" =~ ^[0-9]+$ ]] || { log "ERROR METRICS_GAP_REPEAT_SEC must be a non-negative integer"; exit 2; }
+[[ "$VM_SSH_ATTEMPTS" =~ ^[1-9][0-9]*$ ]] || { log "ERROR VM_SSH_ATTEMPTS must be a positive integer"; exit 2; }
+[[ "$VM_SSH_RETRY_BASE_SEC" =~ ^[0-9]+$ ]] || { log "ERROR VM_SSH_RETRY_BASE_SEC must be a non-negative integer"; exit 2; }
 command -v ssh >/dev/null 2>&1 || { log "ERROR missing required binary: ssh"; exit 1; }
 command -v timeout >/dev/null 2>&1 || { log "ERROR missing required binary: timeout"; exit 1; }
 command -v flock >/dev/null 2>&1 || { log "ERROR missing required binary: flock"; exit 1; }
@@ -53,7 +61,24 @@ fetch_vm_query() {
   else
     payload+=$'\ncurl -fsSG --max-time 15 --data-urlencode "query=$QUERY" --data-urlencode "time=$END" "$API/api/v1/query"\n'
   fi
-  printf '%s' "$payload" | timeout "$VM_SSH_TIMEOUT" ssh -o BatchMode=yes -o ConnectTimeout=10 "$VM_SSH_HOST" bash -s
+  # Retry transient ssh rc=255 drops (contabo-obs public sshd MaxStartups; 2fff41a)
+  # while keeping retry diagnostics out of stdout so successful retries return clean JSON.
+  local attempt=1 rc=0 out="" delay
+  while :; do
+    rc=0
+    out="$(printf '%s' "$payload" | timeout "$VM_SSH_TIMEOUT" ssh -o BatchMode=yes -o ConnectTimeout=10 "$VM_SSH_HOST" bash -s 2>&1)" || rc=$?
+    if [[ "$rc" -eq 0 ]]; then
+      printf '%s\n' "$out"
+      return 0
+    fi
+    if [[ "$rc" -ne 255 || "$attempt" -ge "$VM_SSH_ATTEMPTS" ]]; then
+      printf '%s\n' "$out" >&2
+      return "$rc"
+    fi
+    delay=$(( VM_SSH_RETRY_BASE_SEC * attempt ))
+    sleep "$delay"
+    attempt=$(( attempt + 1 ))
+  done
 }
 
 send_mail() {
@@ -147,15 +172,16 @@ if ! up_json="$(fetch_vm_query query "$UP_QUERY" "$START" "$END" 2>&1)"; then
   notify_gap "VictoriaMetrics query failed over SSH: $(printf '%s' "$up_json" | head -c 240)"
   exit 1
 fi
-if ! python3 - "$up_json" <<'PY'
+if ! python3 - "$up_json" "$TRAEFIK_HOSTS" <<'PY'
 import json, sys
 try:
     result = json.loads(sys.argv[1])
+    expected = set(sys.argv[2].split())
     rows = result["data"]["result"]
     by_host = {row.get("metric", {}).get("host"): float(row["value"][1]) for row in rows}
 except Exception:
     raise SystemExit(1)
-if set(by_host) != {"contabo-a", "contabo-b"} or any(value < 1 for value in by_host.values()):
+if not expected or set(by_host) != expected or any(value < 1 for value in by_host.values()):
     raise SystemExit(1)
 PY
 then

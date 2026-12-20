@@ -14,6 +14,15 @@ cat > "$TMP/bin/ssh" <<'STUB'
 # otherwise the remote `bash -s` (set -u) fails before querying.
 input="$(cat)"
 printf '%s' "$input" > "$TEST_MAIL_DIR/stdin-last.txt"
+printf '%s\n' "$*" >> "$TEST_MAIL_DIR/ssh-args.txt"
+if [[ -n "${TEST_SSH_DROP_COUNT_FILE:-}" && -f "$TEST_SSH_DROP_COUNT_FILE" ]]; then
+  rem="$(cat "$TEST_SSH_DROP_COUNT_FILE")"
+  if (( rem > 0 )); then
+    printf '%s\n' "$((rem - 1))" > "$TEST_SSH_DROP_COUNT_FILE"
+    echo "Connection closed by 62.171.137.73 port 22" >&2
+    exit 255
+  fi
+fi
 if ! grep -q '^API=' <<<"$input" || ! grep -q '^curl ' <<<"$input"; then
   echo "stub ssh: malformed remote payload (API=/curl must be separate lines)" >&2
   exit 99
@@ -34,8 +43,8 @@ chmod +x "$TMP/bin/ssh" "$TMP/bin/msmtp"
 
 cat > "$TMP/up.json" <<'JSON'
 {"status":"success","data":{"resultType":"vector","result":[
-  {"metric":{"host":"contabo-a"},"value":[1700000000,"1"]},
-  {"metric":{"host":"contabo-b"},"value":[1700000000,"1"]}
+  {"metric":{"host":"contabo-b"},"value":[1700000000,"1"]},
+  {"metric":{"host":"contabo-ci-2"},"value":[1700000000,"1"]}
 ]}}
 JSON
 cat > "$TMP/range.json" <<'JSON'
@@ -49,6 +58,7 @@ OUT="$(CONTABO_DEADMAN_ENV_FILE=/nonexistent STATE_DIR="$TMP/state" LOCK_FILE="$
   PATH="$TMP/bin:/usr/bin:/bin" bash "$SCRIPT" --dry-run)"
 [[ "$OUT" == *"relay@docker"* && "$OUT" == *"60s"* ]]
 [[ ! -e "$TMP/mail/messages.txt" ]]
+grep -q -- ' contabo-obs bash -s$' "$TMP/mail/ssh-args.txt"
 
 CONTABO_DEADMAN_ENV_FILE=/nonexistent STATE_DIR="$TMP/state" LOCK_FILE="$TMP/state.lock" \
   PATH="$TMP/bin:/usr/bin:/bin" bash "$SCRIPT" --send >/dev/null
@@ -58,7 +68,7 @@ grep -q -- '-a alerts -f alerts@dtcdev.click -- dev@dtcdev.click' "$TMP/mail/arg
 
 cat > "$TMP/up-gap.json" <<'JSON'
 {"status":"success","data":{"resultType":"vector","result":[
-  {"metric":{"host":"contabo-a"},"value":[1700000000,"1"]}
+  {"metric":{"host":"contabo-b"},"value":[1700000000,"1"]}
 ]}}
 JSON
 export TEST_UP_JSON="$TMP/up-gap.json"
@@ -97,4 +107,20 @@ OUT="$(CONTABO_DEADMAN_ENV_FILE=/nonexistent STATE_DIR="$TMP/state" LOCK_FILE="$
   PATH="$TMP/bin:/usr/bin:/bin" bash "$SCRIPT" --send 2>&1)"
 [[ "$OUT" == *"no sub-2m windows"* && "$OUT" == *"staying silent"* ]]
 [[ ! -s "$TMP/mail/messages.txt" ]]
+
+# TRAEFIK_HOSTS override + transient ssh rc=255 drop (MaxStartups on contabo-obs)
+# must retry cleanly without polluting stdout JSON.
+cat > "$TMP/up-custom.json" <<'JSON'
+{"status":"success","data":{"resultType":"vector","result":[
+  {"metric":{"host":"proxy-1"},"value":[1700000000,"1"]},
+  {"metric":{"host":"proxy-2"},"value":[1700000000,"1"]}
+]}}
+JSON
+printf '2\n' > "$TMP/ssh-drops"
+OUT="$(CONTABO_DEADMAN_ENV_FILE=/nonexistent STATE_DIR="$TMP/state" LOCK_FILE="$TMP/state.lock" \
+  TRAEFIK_HOSTS="proxy-1 proxy-2" TEST_UP_JSON="$TMP/up-custom.json" TEST_RANGE_JSON="$TMP/range.json" \
+  TEST_SSH_DROP_COUNT_FILE="$TMP/ssh-drops" VM_SSH_RETRY_BASE_SEC=0 \
+  PATH="$TMP/bin:/usr/bin:/bin" bash "$SCRIPT" --dry-run)"
+[[ "$OUT" == *"relay@docker"* && "$(cat "$TMP/ssh-drops")" == "0" ]]
+
 printf 'PASS: daily short-503 digest and independent metrics-gap page use direct mail\n'

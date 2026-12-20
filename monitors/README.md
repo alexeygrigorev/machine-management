@@ -437,8 +437,10 @@ findings remain the on-node pager's responsibility. Unaccepted mail delivery
 retains the previous state and retries on the next run, including recovery.
 
 The daily 08:05 Europe/Berlin `contabo-503-digest.sh` queries the two Traefik
-scrape targets and the previous 24 hours of 502/503/504 counters over SSH to
-VictoriaMetrics. It sends one direct SES mail through `msmtp` to
+scrape targets (`TRAEFIK_HOSTS`, default `contabo-b contabo-ci-2` after
+`contabo-a`'s 2026-12-16 retirement into `contabo-ci`) and the previous 24
+hours of 502/503/504 counters over SSH to VictoriaMetrics (`VM_SSH_HOST`,
+default `contabo-obs`). It sends one direct SES mail through `msmtp` to
 `dev@dtcdev.click`, listing windows shorter than 120 seconds. Missing or down
 Traefik scrape targets, a failed query, or malformed metrics raise a separate
 direct-mail monitoring-gap alert; recovery is mailed only after the full
