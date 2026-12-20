@@ -24,6 +24,13 @@
 #   SEQUENTIAL  (default 0; when 1, restore DBs one by one and record per-DB
 #                wall seconds in $LOGDIR/per-db-times.txt — the weekly
 #                stored-backup drill needs per-DB timings)
+#   PGDATA_DIR  (optional host path bind-mounted to /var/lib/postgresql/data
+#                instead of named volume ${CONTAINER}-data, e.g. when the
+#                stage filesystem has more free space than Docker's data-root)
+#   DROP_AFTER_CENSUS (default 0; when 1 with SEQUENTIAL=1, record per-DB
+#                size/public-table/key-table census right after each DB
+#                restores and DROP DATABASE immediately so peak disk usage is
+#                bounded by the single largest DB instead of the sum of all DBs)
 #
 # Dumps expected in DUMPS_DIR as: <db>.dump  (e.g. aisl.dump, website.dump, ...)
 # Exit codes: 0 all restores exit 0; non-zero otherwise.
@@ -38,6 +45,8 @@ DUMPS_DIR="${DUMPS_DIR:-$HOME/tmp/pg-fast-raise-t1037u/dumps}"
 JOBS="${JOBS:-4}"
 DBS="${DBS:-aisl website biz_metrics relay relay_dev umami}"
 SEQUENTIAL="${SEQUENTIAL:-0}"
+PGDATA_DIR="${PGDATA_DIR:-}"
+DROP_AFTER_CENSUS="${DROP_AFTER_CENSUS:-0}"
 
 log() { printf '[fast-pg-raise %s] %s\n' "$(date -u +%FT%TZ)" "$*"; }
 
@@ -74,6 +83,21 @@ if [[ -n "${AGENT_SESSION_ID:-}" ]]; then
   LABEL_ARGS+=(--label "agent.session=${AGENT_SESSION_ID}")
 fi
 
+DUMPS_DIR_ABS="$(cd "$DUMPS_DIR" && pwd)"
+if [[ -n "$PGDATA_DIR" ]]; then
+  mkdir -p "$PGDATA_DIR"
+  PGDATA_DIR_ABS="$(cd "$PGDATA_DIR" && pwd)"
+  if [[ -n "$(ls -A "$PGDATA_DIR_ABS" 2>/dev/null || true)" ]]; then
+    rm -rf "$PGDATA_DIR_ABS"/* "$PGDATA_DIR_ABS"/.[!.]* 2>/dev/null || \
+      docker run --rm "${LABEL_ARGS[@]}" --network none -v "$PGDATA_DIR_ABS:/pgdata" "$IMAGE" \
+        sh -c 'rm -rf /pgdata/* /pgdata/.[!.]*' >/dev/null 2>&1 || true
+  fi
+  DATA_MOUNT=(-v "$PGDATA_DIR_ABS:/var/lib/postgresql/data")
+  log "using host PGDATA_DIR=$PGDATA_DIR_ABS"
+else
+  DATA_MOUNT=(-v "${CONTAINER}-data:/var/lib/postgresql/data")
+fi
+
 if [[ -n "$PORT" ]]; then
   NETWORK_ARGS=(-p "127.0.0.1:$PORT:5432")
   log "starting $CONTAINER on 127.0.0.1:$PORT"
@@ -81,13 +105,26 @@ else
   NETWORK_ARGS=(--network none)
   log "starting $CONTAINER with a local socket only"
 fi
+PG_FLAGS=(
+  -c wal_level=minimal
+  -c max_wal_senders=0
+  -c max_wal_size=256MB
+  -c min_wal_size=64MB
+  -c checkpoint_timeout=30s
+  -c maintenance_work_mem=256MB
+)
+if [[ "$DROP_AFTER_CENSUS" == "1" ]]; then
+  PG_FLAGS+=(-c fsync=off -c full_page_writes=off)
+fi
 docker run -d --rm "${LABEL_ARGS[@]}" --name "$CONTAINER" --restart=no \
+  --shm-size=512m \
   -e POSTGRES_USER="$PGUSER" \
   -e POSTGRES_PASSWORD="$PGPASSWORD" \
   -e POSTGRES_DB=postgres \
-  -v "${CONTAINER}-data:/var/lib/postgresql/data" \
+  "${DATA_MOUNT[@]}" \
+  -v "$DUMPS_DIR_ABS:/dumps:ro" \
   "${NETWORK_ARGS[@]}" \
-  "$IMAGE" >/dev/null
+  "$IMAGE" "${PG_FLAGS[@]}" >/dev/null
 
 log "waiting for pg_isready"
 for i in $(seq 1 60); do
@@ -99,22 +136,29 @@ for i in $(seq 1 60); do
 done
 log "postgres ready"
 
-for db in $DBS; do
-  docker exec "$CONTAINER" createdb -U "$PGUSER" "$db" 2>/dev/null || true
-  docker cp "$DUMPS_DIR/$db.dump" "$CONTAINER:/tmp/$db.dump"
-done
-log "databases created + dumps staged: $DBS"
+key_tables_for_db() {
+  local target="$1" line
+  while IFS= read -r line; do
+    [[ "${line%%:*}" == "$target" ]] && { echo "${line#*:}"; return 0; }
+  done <<<"${KEY_TABLES_SPEC:-}"
+}
 
 LOGDIR="${LOGDIR:-$HOME/tmp/pg-fast-raise-t1037u/logs}"
 mkdir -p "$LOGDIR"
 fail=0
 if [[ "$SEQUENTIAL" == "1" ]]; then
-  log "restoring $DBS sequentially (pg_restore -j $JOBS each)"
+  log "restoring $DBS sequentially from bind-mounted /dumps (pg_restore -j $JOBS each, drop_after_census=$DROP_AFTER_CENSUS)"
   : >"$LOGDIR/per-db-times.txt"
+  if [[ "$DROP_AFTER_CENSUS" == "1" ]]; then
+    : >"$LOGDIR/per-db-sizes.txt"
+    : >"$LOGDIR/per-db-tables.txt"
+    : >"$LOGDIR/per-db-counts.env"
+  fi
   for db in $DBS; do
+    docker exec "$CONTAINER" createdb -U "$PGUSER" "$db" 2>/dev/null || true
     t0="$(date +%s)"
     if docker exec "$CONTAINER" \
-      pg_restore --no-owner --no-acl -U "$PGUSER" -d "$db" -j "$JOBS" -v "/tmp/$db.dump" \
+      pg_restore --no-owner --no-acl -U "$PGUSER" -d "$db" -j "$JOBS" -v "/dumps/$db.dump" \
       >"$LOGDIR/$db.out" 2>"$LOGDIR/$db.err"; then
       t1="$(date +%s)"
       echo "$db $((t1 - t0))" >>"$LOGDIR/per-db-times.txt"
@@ -124,13 +168,30 @@ if [[ "$SEQUENTIAL" == "1" ]]; then
       tail -n 20 "$LOGDIR/$db.err" || true
       fail=1
     fi
+    if [[ "$DROP_AFTER_CENSUS" == "1" ]]; then
+      bytes="$(docker exec "$CONTAINER" psql -U "$PGUSER" -d "$db" -tAc "SELECT pg_database_size(current_database());" 2>/dev/null | tr -d '[:space:]' || true)"
+      [[ "$bytes" =~ ^[0-9]+$ ]] && echo "$db $bytes" >>"$LOGDIR/per-db-sizes.txt" || true
+      tables="$(docker exec "$CONTAINER" psql -U "$PGUSER" -d "$db" -tAc "SELECT count(*) FROM pg_tables WHERE schemaname='public';" 2>/dev/null | tr -d '[:space:]' || true)"
+      echo "$db ${tables:-unavailable}" >>"$LOGDIR/per-db-tables.txt"
+      for table in $(key_tables_for_db "$db"); do
+        rc="$(docker exec "$CONTAINER" psql -U "$PGUSER" -d "$db" -tAc "SELECT count(*) FROM \"${table}\";" 2>/dev/null | tr -d '[:space:]' || true)"
+        echo "$db.$table=${rc:-unavailable}" >>"$LOGDIR/per-db-counts.env"
+      done
+      log "census recorded for $db (tables=${tables:-unavailable}, size=${bytes:-0}B); dropping $db to bound peak disk"
+      docker exec "$CONTAINER" psql -U "$PGUSER" -d postgres -c "DROP DATABASE IF EXISTS \"${db}\";" >/dev/null 2>&1 || true
+      docker exec "$CONTAINER" psql -U "$PGUSER" -d postgres -c "CHECKPOINT;" >/dev/null 2>&1 || true
+    fi
   done
 else
+  for db in $DBS; do
+    docker exec "$CONTAINER" createdb -U "$PGUSER" "$db" 2>/dev/null || true
+  done
+  log "databases created + /dumps mounted: $DBS"
   log "restoring $DBS in parallel (pg_restore -j $JOBS each)"
   pids=""
   for db in $DBS; do
     docker exec "$CONTAINER" \
-      pg_restore --no-owner --no-acl -U "$PGUSER" -d "$db" -j "$JOBS" -v "/tmp/$db.dump" \
+      pg_restore --no-owner --no-acl -U "$PGUSER" -d "$db" -j "$JOBS" -v "/dumps/$db.dump" \
       >"$LOGDIR/$db.out" 2>"$LOGDIR/$db.err" &
     pids="$pids $!:$db"
   done
@@ -147,13 +208,15 @@ else
   done
 fi
 
-log "verify:"
-in_clause="$(printf "'%s'," $DBS | sed 's/,$//')"
-docker exec "$CONTAINER" psql -U "$PGUSER" -d postgres -c \
-  "SELECT datname, pg_size_pretty(pg_database_size(datname)) FROM pg_database WHERE datname IN (${in_clause}) ORDER BY 1;"
-for db in $DBS; do
-  n="$(docker exec "$CONTAINER" psql -U "$PGUSER" -d "$db" -tAc "SELECT count(*) FROM pg_tables WHERE schemaname='public';" 2>/dev/null || echo '?')"
-  log "public tables in $db: $n"
-done
+if [[ "$DROP_AFTER_CENSUS" != "1" ]]; then
+  log "verify:"
+  in_clause="$(printf "'%s'," $DBS | sed 's/,$//')"
+  docker exec "$CONTAINER" psql -U "$PGUSER" -d postgres -c \
+    "SELECT datname, pg_size_pretty(pg_database_size(datname)) FROM pg_database WHERE datname IN (${in_clause}) ORDER BY 1;"
+  for db in $DBS; do
+    n="$(docker exec "$CONTAINER" psql -U "$PGUSER" -d "$db" -tAc "SELECT count(*) FROM pg_tables WHERE schemaname='public';" 2>/dev/null || echo '?')"
+    log "public tables in $db: $n"
+  done
+fi
 
 exit "$fail"

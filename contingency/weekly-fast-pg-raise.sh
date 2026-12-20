@@ -48,6 +48,7 @@ STAGE="${STAGE:-$HOME/tmp/pg-fast-raise-weekly}"
 DUMPS="$STAGE/dumps"
 LOGDIR="$STAGE/logs"
 mkdir -p "$DUMPS" "$LOGDIR" "$STAGE"
+rm -f "$DUMPS"/*.dump 2>/dev/null || true
 
 CONTAINER="${CONTAINER:-pg-fast-raise-weekly}"
 PORT="${PORT:-}"
@@ -140,8 +141,20 @@ teardown_resources() {
   TEARDOWN_DONE=1
   if [[ "$TEARDOWN" == "1" ]]; then
     log "teardown ${CONTAINER}"
+    if [[ -n "${PGDATA_DIR:-}" && -d "$PGDATA_DIR" ]]; then
+      docker exec "$CONTAINER" sh -c 'rm -rf /var/lib/postgresql/data/* /var/lib/postgresql/data/.[!.]*' >/dev/null 2>&1 || true
+    fi
     docker rm -f "$CONTAINER" >/dev/null 2>&1 || true
     docker volume rm "${CONTAINER}-data" >/dev/null 2>&1 || true
+    if [[ -n "${PGDATA_DIR:-}" && -d "$PGDATA_DIR" ]]; then
+      rm -rf "$PGDATA_DIR" >/dev/null 2>&1 || {
+        docker run --rm ${AGENT_SESSION_ID:+--label "agent.session=${AGENT_SESSION_ID}"} --network none \
+          -v "$PGDATA_DIR:/pgdata" "${IMAGE:-postgres:16.15-alpine}" \
+          sh -c 'rm -rf /pgdata/* /pgdata/.[!.]*' >/dev/null 2>&1 || true
+        rm -rf "$PGDATA_DIR" >/dev/null 2>&1 || true
+      }
+    fi
+    rm -f "$DUMPS"/*.dump 2>/dev/null || true
   fi
 }
 trap teardown_resources EXIT
@@ -280,7 +293,25 @@ done
 
 # ---- 3) timed sequential restore ----
 docker pull "${IMAGE:-postgres:16.15-alpine}" >/dev/null
-export CONTAINER PORT JOBS DBS SEQUENTIAL=1
+rm -f "$LOGDIR/per-db-sizes.txt" "$LOGDIR/per-db-tables.txt" "$LOGDIR/per-db-counts.env"
+if [[ -z "${PGDATA_DIR:-}" ]]; then
+  _stage_free="$( { df -PB1 "$STAGE" 2>/dev/null || true; } | awk 'NR==2 {print $4}' )"
+  _docker_probe="$(docker info --format '{{.DockerRootDir}}' 2>/dev/null || true)"
+  [[ -n "${_docker_probe:-}" ]] || _docker_probe="/var/lib/docker"
+  while [[ ! -r "$_docker_probe" && "$_docker_probe" != "/" ]]; do
+    _docker_probe="$(dirname "$_docker_probe")"
+  done
+  _docker_free="$( { df -PB1 "$_docker_probe" 2>/dev/null || true; } | awk 'NR==2 {print $4}' )"
+  if [[ "${_stage_free:-0}" =~ ^[0-9]+$ && "${_docker_free:-0}" =~ ^[0-9]+$ ]] && (( _stage_free > _docker_free )); then
+    PGDATA_DIR="$STAGE/pgdata"
+  fi
+fi
+KEY_TABLES_SPEC=""
+for db in $DBS; do
+  KEY_TABLES_SPEC+="${db}:$(key_tables_of "$db")"$'\n'
+done
+export CONTAINER PORT JOBS DBS SEQUENTIAL=1 DROP_AFTER_CENSUS="${DROP_AFTER_CENSUS:-1}"
+export PGDATA_DIR="${PGDATA_DIR:-}" KEY_TABLES_SPEC
 export DUMPS_DIR="$DUMPS"
 export LOGDIR
 export PGPW_FILE="${PGPW_FILE:-$HOME/tmp/secrets/pg-fast-raise-weekly.pw}"
@@ -304,7 +335,13 @@ log "timed raise T1 rto=${RTO}s rc=${RC}"
 # ---- sizes ----
 SIZES_FILE="$STAGE/db-sizes.txt"
 : >"$SIZES_FILE"
-if docker ps --format '{{.Names}}' | grep -qx "$CONTAINER"; then
+if [[ -f "$LOGDIR/per-db-sizes.txt" ]]; then
+  while read -r db bytes _; do
+    [[ -n "${db:-}" ]] || continue
+    [[ "${bytes:-}" =~ ^[0-9]+$ ]] && echo "$db $bytes" >>"$SIZES_FILE" || true
+    DB_SIZE["$db"]="${bytes:-0}"
+  done <"$LOGDIR/per-db-sizes.txt"
+elif docker ps --format '{{.Names}}' | grep -qx "$CONTAINER"; then
   for db in $DBS; do
     bytes="$(docker exec "$CONTAINER" psql -U "${PGUSER:-drill_admin}" -d "$db" -tAc "SELECT pg_database_size(current_database());" 2>/dev/null | tr -d '[:space:]' || true)"
     [[ "$bytes" =~ ^[0-9]+$ ]] && echo "$db $bytes" >>"$SIZES_FILE" || true
@@ -321,7 +358,11 @@ NEW_COUNTS="$STAGE/rowcounts.new.env"
 : >"$NEW_COUNTS"
 sanity_fail=0
 for db in $DBS; do
-  tables="$(docker exec "$CONTAINER" psql -U "${PGUSER:-drill_admin}" -d "$db" -tAc "SELECT count(*) FROM pg_tables WHERE schemaname='public';" 2>/dev/null | tr -d '[:space:]' || true)"
+  if [[ -f "$LOGDIR/per-db-tables.txt" ]]; then
+    tables="$(awk -v d="$db" '$1 == d { print $2; exit }' "$LOGDIR/per-db-tables.txt")"
+  else
+    tables="$(docker exec "$CONTAINER" psql -U "${PGUSER:-drill_admin}" -d "$db" -tAc "SELECT count(*) FROM pg_tables WHERE schemaname='public';" 2>/dev/null | tr -d '[:space:]' || true)"
+  fi
   DB_TABLES["$db"]="${tables:-?}"
   if ! [[ "${tables:-}" =~ ^[0-9]+$ ]] || (( tables == 0 )); then
     report "DB ${db}: schema check FAILED (public tables: ${tables:-unavailable}) -> FAIL"
@@ -331,7 +372,11 @@ for db in $DBS; do
   fi
   report "DB ${db}: public tables=${tables} size=${DB_SIZE[$db]:-?}B"
   for table in $(key_tables_of "$db"); do
-    rc="$(docker exec "$CONTAINER" psql -U "${PGUSER:-drill_admin}" -d "$db" -tAc "SELECT count(*) FROM \"${table}\";" 2>/dev/null | tr -d '[:space:]' || true)"
+    if [[ -f "$LOGDIR/per-db-counts.env" ]]; then
+      rc="$(sed -n "s/^${db}\.${table}=//p" "$LOGDIR/per-db-counts.env" | tail -n 1)"
+    else
+      rc="$(docker exec "$CONTAINER" psql -U "${PGUSER:-drill_admin}" -d "$db" -tAc "SELECT count(*) FROM \"${table}\";" 2>/dev/null | tr -d '[:space:]' || true)"
+    fi
     if ! [[ "$rc" =~ ^[0-9]+$ ]]; then
       report "  table ${table}: MISSING in restored DB -> FAIL"
       alert "table ${table} missing in restored ${db}" "Restored ${db} has no countable table ${table}."

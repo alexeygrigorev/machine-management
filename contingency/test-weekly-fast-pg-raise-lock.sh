@@ -171,7 +171,41 @@ for _db in aisl website biz_metrics relay relay_dev umami; do
 done
 grep -q "DB cmp:" "$T/run1.log" && bad "drill unexpectedly checked dropped cmp DB" || ok "dropped cmp DB is ignored despite stale mirror artifact"
 [[ -f "$FAKEHOME/tmp/pg-fast-raise-weekly/drill-report.txt" ]] && ok "drill report written" || bad "drill report missing"
+compgen -G "$FAKEHOME/tmp/pg-fast-raise-weekly/dumps/*.dump" >/dev/null && bad "staged .dump files leaked after TEARDOWN=1" || ok "staged .dump files cleaned up on teardown"
 grep -q 'live=unavailable' "$T/run1.log" && ok "unavailable live counts degrade to warnings, not failure" || bad "expected unavailable-live-count warnings"
+
+# --- test 1b: DROP_AFTER_CENSUS=1 pre-drop census handoff ---
+CENSUS_STUB="$T/raise-census-stub.sh"
+cat >"$CENSUS_STUB" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+[[ "${DROP_AFTER_CENSUS:-0}" == "1" ]] || { echo "expected DROP_AFTER_CENSUS=1" >&2; exit 2; }
+: >"$LOGDIR/per-db-sizes.txt"
+: >"$LOGDIR/per-db-tables.txt"
+: >"$LOGDIR/per-db-counts.env"
+for db in $DBS; do
+  echo "$db 98765" >>"$LOGDIR/per-db-sizes.txt"
+  echo "$db 7" >>"$LOGDIR/per-db-tables.txt"
+done
+while IFS= read -r line; do
+  [[ -n "$line" ]] || continue
+  db="${line%%:*}"; tables="${line#*:}"
+  for tbl in $tables; do
+    echo "$db.$tbl=123" >>"$LOGDIR/per-db-counts.env"
+  done
+done <<<"${KEY_TABLES_SPEC:-}"
+EOF
+chmod +x "$CENSUS_STUB"
+env -i PATH="$SHIM:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
+  HOME="$FAKEHOME" LOCK="$T/weekly.lock" STUB_DIR="$T" MIRROR_ROOT="$MIRROR" \
+  RAISE_SH="$CENSUS_STUB" PUSH_SH="$PUSH_STUB" \
+  bash -c "$(printf '%s' "$RUN_UNDER_TEST" | sed "s|/home/alexey/.local/state/dr-fast-pg-raise|$FAKEHOME/.local/state/dr-fast-pg-raise|g")" >"$T/run1b.log" 2>&1
+grep -q 'DB relay: public tables=7 size=98765B' "$T/run1b.log" \
+  && ok "pre-drop census sizes and public table counts consumed" \
+  || bad "pre-drop census sizes/tables not consumed (log: $(tail -10 "$T/run1b.log" | tr '\n' '|'))"
+grep -q 'census relay.email_events restored=123' "$T/run1b.log" \
+  && ok "pre-drop census row counts consumed" \
+  || bad "pre-drop census row counts not consumed"
 
 # --- test 2: genuinely concurrent second run is skipped ---
 rm -f "$T/raise-stub-ran" "$T/push-stub-ran"
