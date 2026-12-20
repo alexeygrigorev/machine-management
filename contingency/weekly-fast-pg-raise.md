@@ -8,7 +8,7 @@
 
 ## What it does
 
-1. Locates the **latest daily dump of every database** in the Storagebox S3 mirror (`~/storagebox/backups/s3/coolify/postgres/<stack>/<db>/…`): `pg-shared` → cmp/aisl/website/**biz_metrics**, `pg-relay` → relay/**relay_dev**, `pg-umami` (contabo-a) → umami. Falls back to a direct S3 read only if a DB has no mirror file and S3 is readable with existing access.
+1. Locates the **latest daily dump of every active database** in the Storagebox S3 mirror (`~/storagebox/backups/s3/coolify/postgres/<stack>/<db>/…`): `pg-shared` → aisl/website/**biz_metrics** (`cmp` dropped 2026-12-14 after final archive; see `backups/README.md`), `pg-relay` → relay/**relay_dev**, `pg-umami` (contabo-obs) → umami. Falls back to a direct S3 read only if a DB has no mirror file and S3 is readable with existing access.
 2. Rejects any backup older than **26 h** (the daily-dump RPO) — a stale artifact fails the drill and pages, it never counts as a pass.
 3. Restores all dumps into a throwaway Postgres (local socket, no published port), **one DB at a time**, recording **per-DB wall seconds and total RTO**.
 4. Per-DB sanity: schema present (public tables > 0), `pg_database_size`, and `count(*)` of key tables compared **both** with the previous drill (state file `~/.local/state/dr-fast-pg-raise/rowcounts.env`) **and** with a live **read-only** count on Contabo (SELECT only — never restores into prod). Warn on ≥ 20 % drop, FAIL + alert on ≥ 50 % drop.
@@ -18,11 +18,10 @@
 
 **Hard guards:** no CF/DNS flip, no Coolify prod restart, no RDS touch. Read-only towards production databases (dump artifacts + SELECT counts only). The weekly container uses its local socket through `docker exec`.
 
-Key tables (overridable per DB via `KEY_TABLES_<DB>` env, e.g. `KEY_TABLES_CMP`):
+Key tables (overridable per DB via `KEY_TABLES_<DB>` env, e.g. `KEY_TABLES_AISL`):
 
 | DB | Key tables |
 |----|------------|
-| cmp | `courses_answer`, `courses_criteriaresponse` |
 | aisl | `email_app_emaillog`, `analytics_useractivity` |
 | website | `courses_cmphistoryclaim`, `courses_answer` |
 | biz_metrics | `metric_daily` |

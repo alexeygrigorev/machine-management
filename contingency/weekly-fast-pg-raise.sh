@@ -52,7 +52,9 @@ mkdir -p "$DUMPS" "$LOGDIR" "$STAGE"
 CONTAINER="${CONTAINER:-pg-fast-raise-weekly}"
 PORT="${PORT:-}"
 JOBS="${JOBS:-4}"
-DBS="${DBS:-cmp aisl website biz_metrics relay relay_dev umami}"
+# cmp was dropped from pg-shared on 2026-12-14 after its final archive
+# (cmp-final-20261214T070408Z.dump.gz; backups/README.md, intake e0a31656).
+DBS="${DBS:-aisl website biz_metrics relay relay_dev umami}"
 TEARDOWN="${TEARDOWN:-1}"
 MIRROR_ROOT="${MIRROR_ROOT:-$HOME/storagebox/backups/s3/coolify/postgres}"
 S3_FALLBACK="${S3_FALLBACK:-1}"

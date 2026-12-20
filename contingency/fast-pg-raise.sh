@@ -20,12 +20,12 @@
 #   PGPW_FILE   (default $HOME/tmp/secrets/pg-fast-raise-t1037u.pw; generated if missing)
 #   DUMPS_DIR   (default $HOME/tmp/pg-fast-raise-t1037u/dumps; storagebox copies staged here)
 #   JOBS        (default 4, passed as pg_restore -j)
-#   DBS         (default "cmp aisl website biz_metrics relay relay_dev umami")
+#   DBS         (default "aisl website biz_metrics relay relay_dev umami")
 #   SEQUENTIAL  (default 0; when 1, restore DBs one by one and record per-DB
 #                wall seconds in $LOGDIR/per-db-times.txt — the weekly
 #                stored-backup drill needs per-DB timings)
 #
-# Dumps expected in DUMPS_DIR as: <db>.dump  (e.g. cmp.dump, aisl.dump, ...)
+# Dumps expected in DUMPS_DIR as: <db>.dump  (e.g. aisl.dump, website.dump, ...)
 # Exit codes: 0 all restores exit 0; non-zero otherwise.
 set -euo pipefail
 
@@ -36,7 +36,7 @@ PGUSER="${PGUSER:-drill_admin}"
 PGPW_FILE="${PGPW_FILE:-$HOME/tmp/secrets/pg-fast-raise-t1037u.pw}"
 DUMPS_DIR="${DUMPS_DIR:-$HOME/tmp/pg-fast-raise-t1037u/dumps}"
 JOBS="${JOBS:-4}"
-DBS="${DBS:-cmp aisl website biz_metrics relay relay_dev umami}"
+DBS="${DBS:-aisl website biz_metrics relay relay_dev umami}"
 SEQUENTIAL="${SEQUENTIAL:-0}"
 
 log() { printf '[fast-pg-raise %s] %s\n' "$(date -u +%FT%TZ)" "$*"; }

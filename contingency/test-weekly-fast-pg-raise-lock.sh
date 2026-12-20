@@ -60,15 +60,16 @@ exit 0
 EOF
 chmod +x "$SHIM"/ssh "$SHIM"/docker
 
-# --- fake Storagebox mirror: one fresh dump per DB (real gzip) ---
+# --- fake Storagebox mirror: one fresh dump per active DB + stale dropped cmp ---
 MIRROR="$T/mirror"
 STAMP_FIX="$(TZ=Europe/Berlin date '+%Y%m%dT%H%M%z')"
-stage_dump() { # $1 = stack, $2 = db
-  local d="$MIRROR/$1/$2"
+stage_dump() { # $1 = stack, $2 = db, $3 = optional stamp
+  local d="$MIRROR/$1/$2" stamp="${3:-$STAMP_FIX}"
   mkdir -p "$d"
-  printf 'fake-dump %s %s\n' "$1" "$2" | gzip -c >"$d/$2-$1-${STAMP_FIX}.dump.gz"
+  printf 'fake-dump %s %s\n' "$1" "$2" | gzip -c >"$d/$2-$1-${stamp}.dump.gz"
 }
-stage_dump pg-shared cmp; stage_dump pg-shared aisl
+stage_dump pg-shared cmp "20261214T0230+0100"
+stage_dump pg-shared aisl
 stage_dump pg-shared website; stage_dump pg-shared biz_metrics
 stage_dump pg-relay relay; stage_dump pg-relay relay_dev
 stage_dump pg-umami umami
@@ -165,9 +166,10 @@ set -e
 grep -q 'RESULT=pass' "$T/push-stub-ran" 2>/dev/null && ok "metrics push called with RESULT=pass" || bad "push stub missing/not pass"
 grep -q 'done result=pass' "$T/run1.log" && ok "log ends with done result=pass" || bad "no success line in run log"
 grep -q 'SKIP' "$T/run1.log" && bad "uncontended run logged SKIP" || ok "no SKIP in successful run"
-for _db in cmp aisl website biz_metrics relay relay_dev umami; do
+for _db in aisl website biz_metrics relay relay_dev umami; do
   grep -q "DB ${_db}:" "$T/run1.log" && ok "drill reported on ${_db}" || bad "no drill line for ${_db}"
 done
+grep -q "DB cmp:" "$T/run1.log" && bad "drill unexpectedly checked dropped cmp DB" || ok "dropped cmp DB is ignored despite stale mirror artifact"
 [[ -f "$FAKEHOME/tmp/pg-fast-raise-weekly/drill-report.txt" ]] && ok "drill report written" || bad "drill report missing"
 grep -q 'live=unavailable' "$T/run1.log" && ok "unavailable live counts degrade to warnings, not failure" || bad "expected unavailable-live-count warnings"
 
