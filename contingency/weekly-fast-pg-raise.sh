@@ -64,12 +64,13 @@ DROP_ALERT_PCT="${DROP_ALERT_PCT:-50}"
 ALERT_TO="${ALERT_TO:-dev@dtcdev.click}"
 STATE_DIR="${STATE_DIR:-$HOME/.local/state/dr-fast-pg-raise}"
 CONTABO_B="${CONTABO_B:-alexey@169.58.124.141}"
-CONTABO_A="${CONTABO_A:-alexey@169.58.119.163}"
+CONTABO_OBS="${CONTABO_OBS:-alexey@62.171.137.73}"
+UMAMI_HOST="${UMAMI_HOST:-$CONTABO_OBS}"
 SSH_ID="${SSH_ID:-$HOME/.ssh/id_contabo}"
 PGUSER_SHARED="${PGUSER_SHARED:-pgadmin}"
 PGUSER_RELAY="${PGUSER_RELAY:-pgadmin}"
 PGUSER_UMAMI="${PGUSER_UMAMI:-}"   # empty = discover POSTGRES_USER from the container env (read-only inspect)
-UMAMI_CONTAINER="${UMAMI_CONTAINER:-}"   # empty = discover via coolify.resourceName=umami-analytics label
+UMAMI_CONTAINER="${UMAMI_CONTAINER:-}"   # empty = discover umami-postgresql container (fallback: coolify.resourceName)
 UMAMI_RESOURCE="${UMAMI_RESOURCE:-umami-analytics}"
 COUNT_TIMEOUT="${COUNT_TIMEOUT:-280s}"
 
@@ -93,7 +94,7 @@ stack_of() {
 }
 host_of() {
   case "$1" in
-    umami) echo "$CONTABO_A" ;;
+    umami) echo "$UMAMI_HOST" ;;
     *) echo "$CONTABO_B" ;;
   esac
 }
@@ -233,14 +234,16 @@ if [[ " $DBS " == *" relay "* || " $DBS " == *" relay_dev "* ]]; then
   PG_RELAY_C="${_pgr[0]:-}"
 fi
 if [[ " $DBS " == *" umami "* && -z "$UMAMI_C" ]]; then
-  # the umami resource holds app + postgres containers; pick postgres by
-  # container name (Coolify postgres service names contain postgres/pg-;
-  # the .Image field can be a bare digest, so it is not matchable).
-  mapfile -t _pgu < <(ssh_host "$CONTABO_A" "sudo -n docker ps --filter label=coolify.resourceName=${UMAMI_RESOURCE} --format '{{.Names}}'" || true)
+  # Umami moved to contabo-obs (compose service umami-postgresql-1) on 2026-12-16;
+  # fall back to Coolify label discovery if not found by compose name.
+  mapfile -t _pgu < <(ssh_host "$UMAMI_HOST" "sudo -n docker ps --filter name=umami-postgresql --format '{{.Names}}'" || true)
+  if [[ "${#_pgu[@]}" -eq 0 ]]; then
+    mapfile -t _pgu < <(ssh_host "$UMAMI_HOST" "sudo -n docker ps --filter label=coolify.resourceName=${UMAMI_RESOURCE} --format '{{.Names}}'" || true)
+  fi
   for _nm in ${_pgu[@]+"${_pgu[@]}"}; do
     if [[ "$_nm" == *postgres* || "$_nm" == pg-* ]]; then UMAMI_C="$_nm"; break; fi
   done
-  [[ -n "$UMAMI_C" ]] || log "WARN: umami postgres container not found (label ${UMAMI_RESOURCE})"
+  [[ -n "$UMAMI_C" ]] || log "WARN: umami postgres container not found on ${UMAMI_HOST}"
 fi
 live_count() { # $1=db $2=table -> prints count or empty
   local db="$1" table="$2" dest container pguser

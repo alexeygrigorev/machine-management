@@ -13,7 +13,7 @@
 # leg unchanged, so both backup legs still exist with zero S3 egress from
 # the mirror. Sources, mapped into the same tree the S3 keys used:
 #   contabo-b:/var/backups/coolify-postgres/*.dump.gz        (daily dumps)
-#   contabo-a:/var/backups/coolify-postgres/*.dump.gz        (daily umami dump)
+#   contabo-obs:/data/umami/*T*Z.dump (+ .verified)          (daily umami dump)
 #     -> coolify/postgres/<stack>/<db>/<YYYY>/<MM>/<DD>/<file>
 #   contabo-b:/var/backups/coolify-postgres-base/*.tar.gz    (weekly basebackup)
 #     -> coolify/postgres/<stack>/base/<file>
@@ -24,7 +24,7 @@
 #     -> coolify/control-plane/<host-id>/<YYYY>/<MM>/<DD>/<file>
 #
 # Steps (each logged; exit 0 only if ALL succeed):
-#   1) dumps from contabo-b (pg-shared/pg-relay) + contabo-a (pg-umami),
+#   1) dumps from contabo-b (pg-shared/pg-relay) + contabo-obs (pg-umami),
 #      basebackup + WAL outbox from contabo-b (WAL age-checked)
 #   2) control-plane bundles from contabo-a and contabo-b
 #   3) prune the 3-day WAL outbox on contabo-b (S3 leg retains 30d)
@@ -45,7 +45,9 @@ STORAGEBOX_ROOT="${STORAGEBOX_ROOT:-$HOME/storagebox/backups}"
 STAGING_ROOT="${STAGING_ROOT:-$HOME/.local/state/storagebox-sync}"
 CP_A_HOST="${CP_A_HOST:-contabo-a}"
 CP_B_HOST="${CP_B_HOST:-contabo-b}"
-DUMP_A_HOST="${DUMP_A_HOST:-contabo-a}"   # second pg_dump origin (pg-umami); same flat dir layout
+DUMP_UMAMI_HOST="${DUMP_UMAMI_HOST:-contabo-obs}"   # pg-umami origin (umami-archive on contabo-obs)
+DUMP_UMAMI_DIR="${DUMP_UMAMI_DIR:-/data/umami}"
+DUMP_UMAMI_RSYNC_PATH="${DUMP_UMAMI_RSYNC_PATH:-sudo -n rsync}"
 DUMP_B_HOST="${DUMP_B_HOST:-contabo-b}"   # primary pg_dump origin (pg-shared + pg-relay)
 CP_A_HOST_ID="${CP_A_HOST_ID:-contabo-a-163}"
 CP_B_HOST_ID="${CP_B_HOST_ID:-contabo-b-141}"
@@ -173,6 +175,33 @@ map_flat() { # $1 = staging dir, $2 = mode (dump|base|cp), $3 = cp host id
   done < <(find "${stage%/}/" -type f -print0)
 }
 
+# Map verified umami-archive dumps (YYYYMMDDTHHMMSSZ.dump + .verified from
+# contabo-obs:/data/umami) into the Storagebox S3-key-like tree as gzipped
+# umami-pg-umami-YYYYMMDDTHHMM+0000.dump.gz. Unverified or non-dated dumps
+# (e.g. initial.dump/final.dump) are ignored.
+map_umami() { # $1 = staging dir
+  local stage="$1" f base dest_dir target_base target tmp_gz
+  while IFS= read -r -d '' f; do
+    base="$(basename "$f")"
+    [[ "$base" =~ ^([0-9]{4})([0-9]{2})([0-9]{2})T([0-9]{2})([0-9]{2})([0-9]{2})Z\.dump$ ]] || continue
+    [[ -f "${f%.dump}.verified" ]] || { log "skip unverified umami dump: $base"; continue; }
+    [[ -s "$f" ]] || { err "empty umami dump: $base"; continue; }
+    dest_dir="coolify/postgres/pg-umami/umami/${BASH_REMATCH[1]}/${BASH_REMATCH[2]}/${BASH_REMATCH[3]}"
+    target_base="umami-pg-umami-${BASH_REMATCH[1]}${BASH_REMATCH[2]}${BASH_REMATCH[3]}T${BASH_REMATCH[4]}${BASH_REMATCH[5]}+0000.dump.gz"
+    mkdir -p "$STORAGEBOX_ROOT/s3/$dest_dir"
+    target="$STORAGEBOX_ROOT/s3/$dest_dir/$target_base"
+    if [[ ! -s "$target" ]]; then
+      tmp_gz="${stage%/}/.${target_base}.tmp.$$"
+      if gzip -n -c "$f" > "$tmp_gz" && install -m 600 "$tmp_gz" "$target"; then
+        rm -f "$tmp_gz"
+      else
+        rm -f "$tmp_gz"
+        err "gzip/install failed: $base"
+      fi
+    fi
+  done < <(find "${stage%/}/" -type f -name '*.dump' -print0)
+}
+
 log "mirror start (contabo-direct, t1852u)"
 
 # Flat staging areas (persistent so daily rsyncs are delta-efficient); files
@@ -181,8 +210,8 @@ log "mirror start (contabo-direct, t1852u)"
 stage_dir() { local d="$STAGING_ROOT/$1"; mkdir -p "$d"; printf '%s' "$d"; }
 
 # 1a) daily pg dumps (flat on the data nodes) -> staging -> nested tree.
-# contabo-b holds pg-shared + pg-relay; contabo-a holds pg-umami. Filenames
-# carry the stack suffix so both origins share one staging dir safely.
+# contabo-b holds pg-shared + pg-relay; contabo-obs holds pg-umami (migrated
+# off contabo-a/contabo-ci on 2026-12-16, dumped by umami-archive).
 DUMPS_STAGE="$(stage_dir dumps)"
 # Per-origin counts (the staging dir is shared, so a plain file count would
 # report the cumulative total on the second line).
@@ -193,23 +222,29 @@ if rsync -a --timeout=900 --include='*.dump.gz' --exclude='*' \
 else
   err "rsync failed for dumps (${DUMP_B_HOST})"
 fi
-if rsync -a --timeout=900 --include='*.dump.gz' --exclude='*' \
-    "${DUMP_A_HOST}:/var/backups/coolify-postgres/" "$DUMPS_STAGE/"; then
-  log "rsync ok dumps (${DUMP_A_HOST}: $(count_staged '.*-pg-umami-[^/]*') staged)"
+map_flat "$DUMPS_STAGE" dump
+
+UMAMI_STAGE="$(stage_dir umami)"
+if rsync -a --no-o --no-g --chmod=Fu=rw,Fgo= --timeout=900 \
+    --rsync-path="$DUMP_UMAMI_RSYNC_PATH" \
+    --include='[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]T[0-9][0-9][0-9][0-9][0-9][0-9]Z.dump' \
+    --include='[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]T[0-9][0-9][0-9][0-9][0-9][0-9]Z.verified' \
+    --exclude='*' \
+    "${DUMP_UMAMI_HOST}:${DUMP_UMAMI_DIR%/}/" "$UMAMI_STAGE/"; then
+  log "rsync ok dumps (${DUMP_UMAMI_HOST}: $(find "${UMAMI_STAGE%/}/" -type f -name '*.dump' | wc -l) staged)"
 else
-  # pg-umami starts 2026-12-11: the contabo-a dir may not exist yet on the
-  # very first runs. Only a confirmed-missing dir (remote `test -d` exit 1)
-  # is a WARN; an unreachable host (ssh exit 255) or any other failure is an
-  # ERROR, otherwise a contabo-a outage would silently stop umami backups.
+  # Only a confirmed-missing dir (remote `test -d` exit 1) is a WARN; an
+  # unreachable host (ssh exit 255) or any other failure is an ERROR,
+  # otherwise a contabo-obs outage would silently stop umami backups.
   rc=0
-  ssh -o BatchMode=yes "$DUMP_A_HOST" 'test -d /var/backups/coolify-postgres' 2>/dev/null || rc=$?
+  ssh -o BatchMode=yes "$DUMP_UMAMI_HOST" "sudo -n test -d '${DUMP_UMAMI_DIR}'" 2>/dev/null || rc=$?
   if [[ "$rc" -eq 1 ]]; then
-    log "WARN: no dump dir yet on ${DUMP_A_HOST} (umami job not installed?)"
+    log "WARN: no dump dir yet on ${DUMP_UMAMI_HOST} (${DUMP_UMAMI_DIR} missing?)"
   else
-    err "rsync failed for dumps (${DUMP_A_HOST}; dir check rc=${rc})"
+    err "rsync failed for dumps (${DUMP_UMAMI_HOST}; dir check rc=${rc})"
   fi
 fi
-map_flat "$DUMPS_STAGE" dump
+map_umami "$UMAMI_STAGE"
 
 # 1b) weekly pg_basebackup tarballs (flat) -> staging -> <stack>/base/<date>/
 BASE_STAGE="$(stage_dir base)"
@@ -254,7 +289,7 @@ for spec in "${CP_A_HOST}:${CP_A_HOST_ID}" "${CP_B_HOST}:${CP_B_HOST_ID}"; do
 done
 
 # Bound the staging areas (the real retention lives on Storagebox + S3).
-find "$STAGING_ROOT/dumps/" "$STAGING_ROOT/base/" "$STAGING_ROOT"/cp-*/ \
+find "$STAGING_ROOT/dumps/" "$STAGING_ROOT/umami/" "$STAGING_ROOT/base/" "$STAGING_ROOT"/cp-*/ \
   -type f -mtime +8 -delete 2>/dev/null || true
 
 # 3) prune the WAL outbox on contabo-b (root-owned; keep a 3-day tail so a
