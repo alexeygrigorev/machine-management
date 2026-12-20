@@ -1,0 +1,21 @@
+# Redirect legacy /courses/* paths on courses.datatalks.club to the unified
+# apex site (datatalks.club/courses/*), complementing courses-host-website.yml.
+# Retired /api/* paths (such as /api/datamailer/events and /api/health/) have
+# no CMP backend anymore and fall through to retired-cmp-unmatched@file (503).
+http:
+  middlewares:
+    courses-nonroot-courses-to-apex:
+      redirectRegex:
+        regex: '^https://courses\.datatalks\.club/courses(/.*)?(\?.*)?$'
+        replacement: 'https://datatalks.club/courses${1}${2}'
+        permanent: true
+
+  routers:
+    courses-nonroot-courses-to-apex:
+      entryPoints: [https]
+      rule: 'Host(`courses.datatalks.club`) && PathRegexp(`^/courses(/.*)?$`) && (Method(`GET`) || Method(`HEAD`))'
+      service: noop@internal
+      middlewares: [courses-nonroot-courses-to-apex]
+      priority: 292
+      tls:
+        certResolver: letsencrypt

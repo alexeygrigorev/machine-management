@@ -8,6 +8,11 @@ http:
       priority: -900
       service: retired-cmp-unmatched
       tls: {}
+    retired-cmp-unmatched-http:
+      entryPoints: [http]
+      rule: 'Host(`courses.datatalks.club`) || Host(`dev.courses.datatalks.club`)'
+      priority: -900
+      service: retired-cmp-unmatched
   services:
     retired-cmp-unmatched:
       loadBalancer:

@@ -37,7 +37,7 @@ for IP in "$A" "$B"; do
 done
 
 echo "== 5. prod edge still serves (no traffic impact) =="
-P1="$(curl -sk -o /dev/null -w "%{http_code}" -m 10 https://courses.datatalks.club/api/health/ || echo 000)"
+P1="$(curl -sk -o /dev/null -w "%{http_code}" -m 10 https://datatalks.club/api/health/ || echo 000)"
 P2="$(curl -sk -o /dev/null -w "%{http_code}" -m 10 https://relay.datatalks.club/health/ || echo 000)"
 [[ "$P1" == "200" ]] && echo "PASS: prod courses health (=200)" || { echo "FAIL: prod courses health (got $P1)"; fail=1; }
 [[ "$P2" =~ ^(200|301|302)$ ]] && echo "PASS: prod relay /health/ (=$P2)" || { echo "FAIL: prod relay /health/ (got $P2)"; fail=1; }

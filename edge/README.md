@@ -72,6 +72,27 @@ IPv4 and IPv6 probes increment the bare-IP router counter, and check both
 public AISL and Relay health endpoints.
 To roll back, move the file out of the watched directory.
 
+## Contabo-ci-2 bare-IP / reverse-DNS traffic and courses.datatalks.club
+
+On 2026-12-20, scanner bursts addressed to `a3.77.3aa9.ip4.static.sl-reverse.com`
+(reverse DNS for `169.58.119.163`) and bare `169.58.119.163` hit Coolify's
+`catchall@file` on `contabo-ci-2` and triggered `F4_catchall_503_burst`:
+
+- `edge/traefik/contabo-ci-2-bare-origin.yml` routes `169.58.119.163`,
+  `a3.77.3aa9.ip4.static.sl-reverse.com`, and IPv6 literals on both `http` and
+  `https` to `noop@file` (503) under `contabo-ci-2-bare-origin@file` (excluded
+  from `F4_5xx_rate_high`), keeping scanner noise out of `catchall@file`.
+- `edge/traefik/courses-nonroot-to-apex.yml` redirects `GET`/`HEAD` requests
+  for `courses.datatalks.club/courses/*` (`308`) to
+  `https://datatalks.club/courses/*`. Retired `/api/*` paths (e.g.
+  `/api/datamailer/events`, `/api/health/`) have no CMP backend and stay on
+  `retired-cmp-unmatched@file` (503), which now also covers `http` so plain
+  HTTP requests do not fall through to `catchall@file`.
+
+Stage and atomically rename `contabo-ci-2-bare-origin.yml`,
+`courses-nonroot-to-apex.yml`, and `retired-cmp-unmatched.yml` into
+`/data/coolify/proxy/dynamic/` on `contabo-ci-2`.
+
 ## Coolify API for GHA (t1040u)
 
 DOCKER-USER keeps host `:8000` closed. GHA reaches Coolify via Traefik:

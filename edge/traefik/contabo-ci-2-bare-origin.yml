@@ -1,0 +1,21 @@
+http:
+  routers:
+    contabo-ci-2-bare-origin:
+      entryPoints:
+        - https
+      # Traefik strips the IPv6 Host brackets and port before matching.
+      # Include the Contabo reverse-DNS name for 169.58.119.163 so external
+      # scanner bursts against the PTR host do not pollute catchall@file.
+      rule: 'Host(`169.58.119.163`) || Host(`a3.77.3aa9.ip4.static.sl-reverse.com`) || HostRegexp(`^([0-9a-f]{0,4}:){2,7}[0-9a-f]{0,4}$`)'
+      priority: 1
+      tls: {}
+      # Use the same empty service as Coolify's catchall. The response stays
+      # 503, but bare-IP and reverse-DNS requests have their own router counter.
+      service: noop@file
+
+    contabo-ci-2-bare-origin-http:
+      entryPoints:
+        - http
+      rule: 'Host(`169.58.119.163`) || Host(`a3.77.3aa9.ip4.static.sl-reverse.com`) || HostRegexp(`^([0-9a-f]{0,4}:){2,7}[0-9a-f]{0,4}$`)'
+      priority: 1
+      service: noop@file
