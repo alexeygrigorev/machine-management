@@ -70,6 +70,11 @@ set -uo pipefail
 MODE="$(cat "${STUB_STATE_DIR}/mode" 2>/dev/null || echo healthy)"
 PG_NAME="mqimefrti7ratmaliirnikov"
 DEPS="ses-ingress-fjnzwomg worker-fjnzwomg provider-events-worker-fjnzwomg scheduler-fjnzwomg web-fjnzwomg"
+if [[ "$MODE" == hb_prod_missing ]]; then
+  DEPS="scheduler-dev web-fjnzwomg"
+elif [[ "$MODE" == hb_dev_stale ]]; then
+  DEPS+=" scheduler-dev"
+fi
 OLD="oascx5kjeimc0ivpttag9z3q-20261024T130608"
 NEW="oascx5kjeimc0ivpttag9z3q-20261024T133508"
 if [[ "$MODE" == retiring_* || "$MODE" == live_* || "$MODE" == removed_* || "$MODE" == restart_error ]]; then
@@ -187,7 +192,7 @@ case "${1:-}" in
         fi
         ;;
       *'.Config.Env'*)
-        if [[ "$MODE" == queue_stuck_devdb && "$target" == provider-events-worker-* ]]; then
+        if [[ "$target" == scheduler-dev || ( "$MODE" == queue_stuck_devdb && "$target" == provider-events-worker-* ) ]]; then
           echo "DATABASE_URL=postgres://relay_app:redacted@${PG_NAME}:5432/relay_dev"
         elif [[ "$target" != "$PG_NAME" ]]; then
           echo "DATABASE_URL=postgres://relay_app:redacted@${PG_NAME}:5432/relay"
@@ -251,9 +256,12 @@ case "${1:-}" in
     cmd="$1"; shift
     # Record the psql/pg_isready database per container for T10 mapping proof.
     prev=""
+    db=""
     for a in "$@"; do
       if [[ "$prev" == "-d" ]]; then
-        printf '%s %s\n' "$c" "$a" >> "${STUB_STATE_DIR}/seen-dbs"
+        db="$a"
+        printf '%s %s\n' "$c" "$db" >> "${STUB_STATE_DIR}/seen-dbs"
+        break
       fi
       prev="$a"
     done
@@ -327,7 +335,11 @@ case "${1:-}" in
         echo "t"; exit 0
       fi
       if [[ "$sql" == *"FROM relay_scheduler_heartbeat"* ]]; then
-        if [[ "$MODE" == "hb_stale" || "$MODE" == "young_sql" ]] && ! was_restarted "scheduler-fjnzwomg"; then
+        if [[ "$MODE" == hb_prod_missing && "$db" == relay ]]; then
+          echo "736"
+        elif [[ "$MODE" == hb_dev_stale && "$db" == relay_dev ]] && ! was_restarted scheduler-dev; then
+          echo "420"
+        elif [[ "$MODE" == "hb_stale" || "$MODE" == "young_sql" ]] && ! was_restarted "scheduler-fjnzwomg"; then
           echo "420"
         else
           echo "8"
@@ -439,6 +451,26 @@ if [[ "$out" == *"FAIL check=progress-scheduler-heartbeat"* && "$out" == *"HEALE
   pass "T7 stale SQL relay_scheduler_heartbeat caught and scheduler-* AUTOHEALED"
 else
   fail "T7 stale scheduler heartbeat (rc=$rc) -- $out"
+fi
+
+# A stale production database and a healthy DEV scheduler share one Postgres.
+out=""; set +e; out="$(run_watchdog hb_prod_missing)"; rc=$?; set -e
+if [[ "$out" == *"FAIL check=progress-scheduler-heartbeat pg=pg-relay db=relay scheduler=none age=736s"* \
+  && "$out" == *"OK check=progress-scheduler-heartbeat-pg-relay.relay_dev pg=pg-relay db=relay_dev scheduler=scheduler-dev age=8s"* \
+  && "$out" != *"RESTART dep=scheduler-"* ]]; then
+  pass "T7b stale prod heartbeat alerts without restarting a healthy DEV scheduler"
+else
+  fail "T7b prod heartbeat routed to DEV (rc=$rc) -- $out"
+fi
+
+out=""; set +e; out="$(run_watchdog hb_dev_stale)"; rc=$?; set -e
+if [[ "$out" == *"OK check=progress-scheduler-heartbeat pg=pg-relay db=relay scheduler=scheduler-fjnzwomg age=8s"* \
+  && "$out" == *"FAIL check=progress-scheduler-heartbeat-pg-relay.relay_dev pg=pg-relay db=relay_dev scheduler=scheduler-dev age=420s"* \
+  && "$out" == *"HEALED check=progress-scheduler-heartbeat-pg-relay.relay_dev scheduler=scheduler-dev age=8s"* \
+  && "$out" != *"RESTART dep=scheduler-fjnzwomg"* ]]; then
+  pass "T7c stale DEV heartbeat restarts DEV and verifies recovery in the DEV database"
+else
+  fail "T7c DEV heartbeat recovery (rc=$rc) -- $out"
 fi
 
 # ---- T8: Fresh TCP OK, stuck READY task in django_tasks_database_dbtaskresult -> AUTOHEALED ----

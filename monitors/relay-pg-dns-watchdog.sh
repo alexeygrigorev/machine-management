@@ -973,66 +973,90 @@ probe_worker_progress() {
   return 0
 }
 
-check_pg_worker_progress() {
-  # $1=label $2=pg_container $3=space-separated dependent containers
-  [[ "$PROGRESS_SQL_CHECKS" == "1" ]] || return 0
-  local label="$1" pg="$2" deps="$3" db
-  db="$(pg_db_for_label "$label")"
-  docker exec "$pg" psql -U "$PGUSER" -d "$db" -tAqc "SELECT 1" >/dev/null 2>&1 || return 0
-
-  # 1) Relay scheduler heartbeat freshness
-  local has_hb
+check_scheduler_heartbeat() {
+  local label="$1" pg="$2" db="$3" sched_c="$4" hb_check="$5"
+  local has_hb hb_age hb_pre
   has_hb="$(docker exec "$pg" psql -U "$PGUSER" -d "$db" -tAqc "SELECT to_regclass('public.relay_scheduler_heartbeat') IS NOT NULL;" 2>/dev/null | tr -d '[:space:]')"
-  if [[ "$has_hb" == "t" ]]; then
-    local sched_c="" d hb_age hb_pre hb_check="progress-scheduler-heartbeat"
-    for d in $deps; do
-      [[ "$d" == scheduler-* ]] && { sched_c="$d"; break; }
-    done
-    hb_age="$(docker exec "$pg" psql -U "$PGUSER" -d "$db" -tAqc "SELECT COALESCE(EXTRACT(EPOCH FROM (NOW() - MAX(ticked_at)))::int, 999999) FROM relay_scheduler_heartbeat;" 2>/dev/null | tr -d '[:space:]')"
-    if [[ -n "$sched_c" ]] && { dependent_is_retiring "$sched_c" || dependent_is_young "$sched_c"; }; then
-      : # Leave existing alert state untouched during startup.
-    elif [[ "$hb_age" =~ ^-?[0-9]+$ ]]; then
-      (( hb_age < 0 )) && hb_age=0
-      if (( hb_age <= SCHEDULER_MAX_AGE_SEC )); then
-        log "OK check=${hb_check} pg=${label} scheduler=${sched_c:-none} age=${hb_age}s max=${SCHEDULER_MAX_AGE_SEC}s"
-        mark_ok "$hb_check"
-      else
-        log "FAIL check=${hb_check} pg=${label} scheduler=${sched_c:-none} age=${hb_age}s max=${SCHEDULER_MAX_AGE_SEC}s"
-        hb_pre="$hb_age"
-        if [[ -n "$sched_c" ]] && restart_dependent "$sched_c"; then
-          sleep "$RESTART_VERIFY_WAIT"
-          dependent_is_retiring "$sched_c" && return
-          hb_age="$(docker exec "$pg" psql -U "$PGUSER" -d "$db" -tAqc "SELECT COALESCE(EXTRACT(EPOCH FROM (NOW() - MAX(ticked_at)))::int, 999999) FROM relay_scheduler_heartbeat;" 2>/dev/null | tr -d '[:space:]')"
-          dependent_is_retiring "$sched_c" && return
-          FAILED=1
-          if [[ "$hb_age" =~ ^-?[0-9]+$ ]] && (( hb_age <= SCHEDULER_MAX_AGE_SEC )); then
-            log "HEALED check=${hb_check} scheduler=${sched_c} age=${hb_age}s after restart"
-            send_alert "$hb_check" "AUTOHEALED" \
-              "Relay scheduler heartbeat (relay_scheduler_heartbeat.ticked_at) on $(hostname) was stale while fresh TCP probe was green. Auto-restarted ${sched_c}.
+  [[ "$has_hb" == "t" ]] || return 0
+  hb_age="$(docker exec "$pg" psql -U "$PGUSER" -d "$db" -tAqc "SELECT COALESCE(EXTRACT(EPOCH FROM (NOW() - MAX(ticked_at)))::int, 999999) FROM relay_scheduler_heartbeat;" 2>/dev/null | tr -d '[:space:]')"
+  if [[ -n "$sched_c" ]] && { dependent_is_retiring "$sched_c" || dependent_is_young "$sched_c"; }; then
+    : # Leave existing alert state untouched during startup.
+  elif [[ "$hb_age" =~ ^-?[0-9]+$ ]]; then
+    (( hb_age < 0 )) && hb_age=0
+    if (( hb_age <= SCHEDULER_MAX_AGE_SEC )); then
+      log "OK check=${hb_check} pg=${label} db=${db} scheduler=${sched_c:-none} age=${hb_age}s max=${SCHEDULER_MAX_AGE_SEC}s"
+      mark_ok "$hb_check"
+    else
+      log "FAIL check=${hb_check} pg=${label} db=${db} scheduler=${sched_c:-none} age=${hb_age}s max=${SCHEDULER_MAX_AGE_SEC}s"
+      hb_pre="$hb_age"
+      if [[ -n "$sched_c" ]] && restart_dependent "$sched_c"; then
+        sleep "$RESTART_VERIFY_WAIT"
+        dependent_is_retiring "$sched_c" && return
+        hb_age="$(docker exec "$pg" psql -U "$PGUSER" -d "$db" -tAqc "SELECT COALESCE(EXTRACT(EPOCH FROM (NOW() - MAX(ticked_at)))::int, 999999) FROM relay_scheduler_heartbeat;" 2>/dev/null | tr -d '[:space:]')"
+        dependent_is_retiring "$sched_c" && return
+        FAILED=1
+        if [[ "$hb_age" =~ ^-?[0-9]+$ ]] && (( hb_age <= SCHEDULER_MAX_AGE_SEC )); then
+          log "HEALED check=${hb_check} scheduler=${sched_c} age=${hb_age}s after restart"
+          send_alert "$hb_check" "AUTOHEALED" \
+            "Relay scheduler heartbeat (relay_scheduler_heartbeat.ticked_at) on $(hostname) was stale while fresh TCP probe was green. Auto-restarted ${sched_c}.
 
 Pre-restart reason: heartbeat age=${hb_pre}s > max ${SCHEDULER_MAX_AGE_SEC}s
 Post-restart result: heartbeat age=${hb_age}s (ok)"
-          else
-            log "STILLFAIL check=${hb_check} scheduler=${sched_c} age=${hb_age:-unknown}s after restart"
-            send_alert "$hb_check" "FAIL" \
-              "Relay scheduler heartbeat on $(hostname) remains stale after restarting ${sched_c}.
+        else
+          log "STILLFAIL check=${hb_check} scheduler=${sched_c} age=${hb_age:-unknown}s after restart"
+          send_alert "$hb_check" "FAIL" \
+            "Relay scheduler heartbeat on $(hostname) remains stale after restarting ${sched_c}.
 
 Pre-restart reason: heartbeat age=${hb_pre}s > max ${SCHEDULER_MAX_AGE_SEC}s
 Post-restart result: heartbeat age=${hb_age:-unknown}s (still stale)"
-          fi
-        else
-          [[ "$?" -eq 2 ]] && return
-          [[ -n "$sched_c" ]] && dependent_is_retiring "$sched_c" && return
-          FAILED=1
-          send_alert "$hb_check" "FAIL" \
-            "Relay scheduler heartbeat on $(hostname) is stale; scheduler=${sched_c:-not-found}.
+        fi
+      else
+        [[ "$?" -eq 2 ]] && return
+        [[ -n "$sched_c" ]] && dependent_is_retiring "$sched_c" && return
+        FAILED=1
+        send_alert "$hb_check" "FAIL" \
+          "Relay scheduler heartbeat on $(hostname) is stale; scheduler=${sched_c:-not-found}.
 
 Pre-restart reason: heartbeat age=${hb_age}s > max ${SCHEDULER_MAX_AGE_SEC}s
 Post-restart result: not restarted (cooldown, DRY_RUN or no scheduler container)"
-        fi
       fi
     fi
   fi
+}
+
+check_pg_worker_progress() {
+  # $1=label $2=pg_container $3=space-separated dependent containers $4=pg_name
+  [[ "$PROGRESS_SQL_CHECKS" == "1" ]] || return 0
+  local label="$1" pg="$2" deps="$3" pgname="$4" db
+  db="$(pg_db_for_label "$label")"
+
+  # One heartbeat row per database. Bind both the read and restart to the
+  # scheduler's configured database on this Postgres, even if prod is down
+  # and only a DEV scheduler remains in the dependent list.
+  local d block target host scheduler_db
+  local -A schedulers=()
+  for d in $deps; do
+    [[ "$d" == scheduler-* ]] || continue
+    dependent_is_retiring "$d" && continue
+    block="$(dep_env_block "$d")"
+    target="$(parse_db_target "$block")"
+    host="${target%% *}"
+    [[ "$host" == "$pg" || "$host" == "$pgname" ]] || continue
+    scheduler_db="$(parse_db_name "$block")"
+    [[ -n "$scheduler_db" ]] || continue
+    [[ -z "${schedulers[$scheduler_db]:-}" ]] || continue
+    schedulers[$scheduler_db]="$d"
+  done
+
+  # Keep alerting on the configured database if its scheduler is missing.
+  check_scheduler_heartbeat "$label" "$pg" "$db" "${schedulers[$db]:-}" progress-scheduler-heartbeat
+  for scheduler_db in "${!schedulers[@]}"; do
+    [[ "$scheduler_db" == "$db" ]] && continue
+    check_scheduler_heartbeat "$label" "$pg" "$scheduler_db" "${schedulers[$scheduler_db]}" \
+      "progress-scheduler-heartbeat-$(safe_name "$label.$scheduler_db")"
+  done
+
+  docker exec "$pg" psql -U "$PGUSER" -d "$db" -tAqc "SELECT 1" >/dev/null 2>&1 || return 0
 
   # 2) django_tasks_database_dbtaskresult ready-backlog freshness
   local has_tasks
@@ -1409,7 +1433,7 @@ PG '${pg}' itself is healthy (pg_isready ok). If this repeats every cooldown, in
     fi
   done
 
-  check_pg_worker_progress "$label" "$pg" "$deps"
+  check_pg_worker_progress "$label" "$pg" "$deps" "$pgname"
 }
 
 for label in $PG_LABELS; do
