@@ -8,7 +8,11 @@ mkdir -p "$TMP/bin" "$TMP/data/wal_spool" "$TMP/state"
 export TEST_ROOT="$TMP"
 cat > "$TMP/bin/docker" <<'STUB'
 #!/bin/bash
-printf '%s/data\n' "$TEST_ROOT"
+if [[ "$2" == "ctr-relay" ]]; then
+  printf '%s/data-relay\n' "$TEST_ROOT"
+else
+  printf '%s/data\n' "$TEST_ROOT"
+fi
 STUB
 cat > "$TMP/bin/aws" <<'STUB'
 #!/bin/bash
@@ -54,3 +58,24 @@ if WAL_OUTBOX_DIR="$TMP/outbox-blocker" run_shipper; then echo 'FAIL expected ou
 grep -q 'outbox copy failed (S3 leg OK)' "$TMP/log"
 [[ ! -e "$TMP/data/wal_spool/00000001000000060000007C" ]]
 echo 'PASS outbox failure marks the run failed but never retains the spool copy'
+
+# Per-stack locking: a busy pg-relay run must not starve pg-shared.
+mkdir -p "$TMP/data-relay/wal_spool"
+printf '2026-10-28T02:50:04Z\n' > "$TMP/state/last-success-pg-shared"
+printf 'shared segment' > "$TMP/data/wal_spool/00000001000000060000007D"
+printf 'relay segment' > "$TMP/data-relay/wal_spool/000000010000000700000001"
+exec 8>"$TMP/shipper-pg-relay.lock"
+flock -n 8
+PATH="$TMP/bin:/usr/bin:/bin" COOLIFY_WAL_ENV_FILE="$TMP/absent" \
+  S3_BUCKET=test WAL_STACKS="pg-shared pg-relay" \
+  PG_RELAY_CONTAINER=ctr-relay \
+  WAL_SHIPPER_STATE_DIR="$TMP/state" \
+  WAL_SHIPPER_LOCK="$TMP/shipper.lock" \
+  WAL_OUTBOX_DIR="$TMP/outbox" \
+  bash "$ROOT/backups/coolify-wal-shipper.sh" >"$TMP/log" 2>&1 || { cat "$TMP/log"; exit 1; }
+exec 8>&-
+[[ "$(cat "$TMP/state/last-success-pg-shared")" == '2026-10-28T02:55:04Z' ]]
+[[ ! -e "$TMP/data/wal_spool/00000001000000060000007D" ]]
+[[ -e "$TMP/data-relay/wal_spool/000000010000000700000001" ]]
+grep -q 'stack=pg-relay another shipper run is in progress' "$TMP/log"
+echo 'PASS per-stack lock prevents busy pg-relay from starving pg-shared'
