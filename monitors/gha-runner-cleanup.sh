@@ -21,8 +21,9 @@
 #      (default 70%), prunes unused Docker objects older than 24h.
 #   4. Every run (hourly timer) prunes the ROOTLESS Docker store of each user
 #      in ROOTLESS_DOCKER_USERS (default gha-runner): BuildKit cache, stopped
-#      containers and our own pushed image tags (OWN_IMAGE_PREFIXES) older
-#      than DOCKER_PRUNE_UNTIL (default 2h), plus all unused images older than
+#      containers, our own pushed images (OWN_IMAGE_PREFIXES, by tag or by
+#      digest-only ref) and unreferenced anonymous volumes older than
+#      DOCKER_PRUNE_UNTIL (default 2h), plus all unused images older than
 #      24h when disk >= DOCKER_PRUNE_PCT. The root `docker` CLI talks to
 #      /var/run/docker.sock and never sees ~gha-runner/.local/share/docker,
 #      which is why contabo-ci filled up on 2026-12-07 (b5b1d794, t4319u).
@@ -112,6 +113,21 @@ until_to_seconds() {
   esac
 }
 
+# Print the first of the given image refs (one per line / space separated)
+# that starts with one of OWN_IMAGE_PREFIXES; nothing when none match.
+own_image_ref() {
+  local r prefix
+  for r in $1; do
+    [[ "$r" == *"<none>"* ]] && continue
+    for prefix in $OWN_IMAGE_PREFIXES; do
+      if [[ "${r,,}" == "${prefix,,}"* ]]; then
+        printf '%s\n' "$r"
+        return 0
+      fi
+    done
+  done
+}
+
 # Prune one user's rootless docker store. Never touches anything newer than
 # DOCKER_PRUNE_UNTIL, so a running job's fresh layers/images stay intact.
 # $1=user $2=disk_used_pct
@@ -132,29 +148,49 @@ prune_rootless_docker_for() {
     || log "WARN: rootless builder prune failed for ${user}"
   rootless_docker "$user" "$uid" container prune -f --filter "until=${DOCKER_PRUNE_UNTIL}" >/dev/null 2>&1 \
     || log "WARN: rootless container prune failed for ${user}"
-  # Our own release tags are already pushed to the registry; drop local copies
-  # older than the age floor. Images in use by a container are refused by rmi.
+  # Our own release images are already pushed to the registry; drop local
+  # copies older than the age floor. Images in use by a container are refused
+  # by rmi. Digest-pinned pulls/builds (e.g. ghcr.io/datatalksclub/relay@sha256:..)
+  # list as <none>:<none> yet are NOT dangling, so neither the tag match nor
+  # `image prune` ever removed them: resolve their RepoTags/RepoDigests by ID
+  # (contabo-obs reached 86% on 2026-12-21 with ~4.2 GB of these, t2059u).
   now="$(date +%s)"
   cutoff=$(( now - $(until_to_seconds "$DOCKER_PRUNE_UNTIL") ))
-  local ref created created_s prefix own removed=0
-  while IFS='|' read -r ref created; do
-    [[ -n "$ref" && "$ref" != *"<none>"* ]] || continue
-    own=0
-    for prefix in $OWN_IMAGE_PREFIXES; do
-      [[ "${ref,,}" == "${prefix,,}"* ]] && own=1
-    done
-    [[ "$own" == 1 ]] || continue
+  local id ref created created_s removed=0
+  while IFS='|' read -r id ref created; do
+    [[ -n "$id" ]] || continue
+    if [[ -z "$ref" || "$ref" == *"<none>"* ]]; then
+      ref="$(own_image_ref "$(rootless_docker "$user" "$uid" image inspect \
+        -f '{{range .RepoTags}}{{println .}}{{end}}{{range .RepoDigests}}{{println .}}{{end}}' "$id" 2>/dev/null || true)")"
+    else
+      ref="$(own_image_ref "$ref")"
+    fi
+    [[ -n "$ref" ]] || continue
     created_s="$(date -d "${created% [A-Z]*}" +%s 2>/dev/null || echo "$now")"
     if [[ "$created_s" -lt "$cutoff" ]]; then
       rootless_docker "$user" "$uid" rmi "$ref" >/dev/null 2>&1 && removed=$((removed + 1)) || true
     fi
-  done < <(rootless_docker "$user" "$uid" images --format '{{.Repository}}:{{.Tag}}|{{.CreatedAt}}' 2>/dev/null || true)
+  done < <(rootless_docker "$user" "$uid" images --format '{{.ID}}|{{.Repository}}:{{.Tag}}|{{.CreatedAt}}' 2>/dev/null || true)
+  # Anonymous volumes left behind by `docker compose down` / `docker run`
+  # without --rm are never reused and `volume prune` was never run: 59 of them
+  # (3.2 GB, oldest 2026-12-11) sat on contabo-obs. Remove unreferenced
+  # anonymous volumes older than the age floor; named volumes are kept.
+  local vol vcreated vremoved=0
+  while read -r vol; do
+    [[ -n "$vol" ]] || continue
+    vcreated="$(rootless_docker "$user" "$uid" volume inspect -f '{{.CreatedAt}}' "$vol" 2>/dev/null || true)"
+    created_s="$(date -d "$vcreated" +%s 2>/dev/null || echo "$now")"
+    if [[ "$created_s" -lt "$cutoff" ]]; then
+      rootless_docker "$user" "$uid" volume rm "$vol" >/dev/null 2>&1 && vremoved=$((vremoved + 1)) || true
+    fi
+  done < <(rootless_docker "$user" "$uid" volume ls -q --filter dangling=true \
+             --filter label=com.docker.volume.anonymous 2>/dev/null || true)
   rootless_docker "$user" "$uid" image prune -f --filter "until=${DOCKER_PRUNE_UNTIL}" >/dev/null 2>&1 || true
   if [[ "$used_pct" =~ ^[0-9]+$ && "$used_pct" -ge "$DOCKER_PRUNE_PCT" ]]; then
     rootless_docker "$user" "$uid" image prune -af --filter "until=24h" >/dev/null 2>&1 || true
   fi
   after="$(root_disk_avail_kb)"
-  log "PRUNED rootless docker for ${user}: removed ${removed} own image tags, freed $(( (after - before) / 1024 )) MiB (avail $(( after / 1048576 )) GiB)"
+  log "PRUNED rootless docker for ${user}: removed ${removed} own images, ${vremoved} anonymous volumes, freed $(( (after - before) / 1024 )) MiB (avail $(( after / 1048576 )) GiB)"
 }
 
 prune_rootless_docker() {

@@ -443,9 +443,9 @@ cat > "${DSTUB}/docker" <<'STUB'
 #!/usr/bin/env bash
 echo "DOCKER_HOST=${DOCKER_HOST} $*" >> "${STUB_DOCKER_LOG}"
 if [[ "$1" == "images" ]]; then
-  echo "ghcr.io/datatalksclub/website:old|2020-01-01 10:00:00 +0000 UTC"
-  echo "ghcr.io/datatalksclub/website:new|$(date -u '+%Y-%m-%d %H:%M:%S') +0000 UTC"
-  echo "python:3.12|2020-01-01 10:00:00 +0000 UTC"
+  echo "sha256:old1|ghcr.io/datatalksclub/website:old|2020-01-01 10:00:00 +0000 UTC"
+  echo "sha256:new1|ghcr.io/datatalksclub/website:new|$(date -u '+%Y-%m-%d %H:%M:%S') +0000 UTC"
+  echo "sha256:py1|python:3.12|2020-01-01 10:00:00 +0000 UTC"
 fi
 exit 0
 STUB
