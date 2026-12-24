@@ -10,6 +10,14 @@
 # Reads: if READ_DATABASE_URL points at the promoted target, other users read as of the rollback moment
 # until the web apps' READ_DATABASE_URL is moved back to pg-standby-shared (RUNBOOK.md, rollback step 4).
 set -uo pipefail
+# RETIRED 2026-12-16: the website primary is pg-website on contabo-c and production reaches it directly; the
+# `website` database left in pg-shared on contabo-b is a read-only leftover (default_transaction_read_only=on since
+# 2026-12-24). Running this against production would point it at a retired database, as the stale pooler env did
+# on 2026-12-15. Kept as the record of the 2026-12 move; it refuses DB=website.
+if [[ "${DB:-website}" == website && "${I_KNOW_THE_WEBSITE_PRIMARY_MOVED_TO_CONTABO_C:-}" != yes ]]; then
+  echo "ABORT: retired script: the website primary is pg-website on contabo-c (see RUNBOOK.md, 'Status')." >&2
+  exit 64
+fi
 MODE="${MODE:-check}"; DB="${DB:-website}"; PGB_FILTER="${PGB_FILTER:-website-pgbouncer-prod}"
 TARGET="${TARGET:-pg-website}"; PUB="${PUB:-website_rev}"; B_HOST="${B_HOST:-10.100.0.2}"; B_PORT="${B_PORT:-5432}"
 APPLY_TIMEOUT_S="${APPLY_TIMEOUT_S:-20}"

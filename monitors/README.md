@@ -29,6 +29,7 @@ does not spam. This is the **continuous** monitor (every 5 min), unlike
 | **Content markers** | each `name=url::marker` triple in `CONTENT_CHECKS` must return 2xx/3xx **and** the body (lowercased, whitespace-stripped) must contain the marker verbatim — catches proxy-default-page / error-page-with-200 incidents that status-only checks miss |
 | **AISHL jobs** | `CHECK_AISL_Q=1` on b checks recent failure count and age of the latest successful task with read-only, bounded SQL; real app failures remain red until repaired |
 | **Physical standby / slot** | `STANDBY_CHECKS="name=container[:max_gap_bytes[:max_silence_s]]"` on the standby host (a: `website=pg-website`): in recovery, WAL receiver `streaming`, received-not-replayed WAL under 256 MiB, last message from the primary under 180 s. `SLOT_CHECKS="slot[:max_bytes]"` on the primary host (b: `website_a_target`): slot exists, active, not `lost`/`unreserved`, retained WAL under 1 GiB (cap `max_slot_wal_keep_size=2GB`). Remove the standby entry at a planned promotion ([website DB move runbook](../deployments/website-db-move/RUNBOOK.md)) |
+| **Website database target** | `WEBSITE_DB_PRIMARY=pg-website` on the website host (c): every container's saved `DATABASE_URL`/PgBouncer upstream for `website`, and a running pooler's live config, is the live primary; the primary is not in recovery. See [Website database target](#website-database-target-2026-12-24) |
 | **Host / containers** | root-disk usage and Created containers older than `CREATED_GRACE_SEC` on both nodes; node-exporter and cAdvisor scrape both hosts into VictoriaMetrics |
 | **Backup freshness** | four DB dumps plus both stacks' WAL shipper success markers on b; these checks remain enabled there. WAL staleness is **idle-tolerant** (a3348a3e/t1862u): before paging a timestamp older than `WAL_STALE_SECONDS`, the healthcheck verifies `pg_stat_archiver` (current WAL within one segment of last archived, `failed_count` flat vs the previous verified run) and an empty PGDATA spool — an idle DB does not page, while backlog, rising failures, unshipped spool segments, or an unverifiable state still page (fail-closed) within ~20 min. A state file read empty mid-publish (shipper publishes by truncate+write; atomic since 91e25fd) is re-read once before failing |
 
@@ -225,7 +226,7 @@ Test: `bash monitors/tests/test-coolify-proxy-networks.sh`
 | Host | Role | Required env skips |
 |------|------|--------------------|
 | **contabo-b** `.141` | data node: Postgres, nightly `.dump.gz`, WAL shipper; sole on-node public HTTP/content pager | public checks **ON** (`SKIP_PUBLIC_HTTP_CHECKS=0`); backup checks **ON** (`SKIP_BACKUP_CHECKS` unset/0) for `EXPECT_DBS="aisl relay"`; `WAL_STACKS="pg-shared pg-relay"`. `website` must NOT be in `EXPECT_DBS` here: the copy left in `pg-shared` is not the live DB and is no longer dumped (2026-12-24) |
-| **contabo-c** `161.97.85.10` (WG `10.100.0.4`) | website app + singleton worker, `pg-website` primary (slot `website_b_standby`), qna-relay. Healthcheck installed 2026-12-18 (intake 96fdca46) | `SKIP_PG_SHARED=1`, `SKIP_PG_RELAY=1`, `SKIP_PUBLIC_HTTP_CHECKS=1`, backup check **ON** for the live website dump only: `SKIP_BACKUP_CHECKS=0`, `DUMP_DIR=/var/backups/website-primary/coolify/postgres/pg-website/website`, `DUMP_NESTED=1`, `EXPECT_DBS="website"`, `WAL_STACKS=` (explicit empty: pg-website WAL ships via `dtc-website-backup`, which writes no shipper marker, so WAL freshness is not checked here). `dump-website` pages when the newest dump is older than 36 h or missing (`tests/test-dump-nested-live.sh`). `LATENCY_PROBES=` (empty). `CHECK_WEBSITE_WORKER=1` + `CONTENT_CHECKS` `website-worker=http://10.100.0.4:18981/::ok`; `SLOT_CHECK_CONTAINER=pg-website SLOT_CHECKS=website_b_standby`. Mail: `/etc/relay-monitors.toml` + `/opt/relay-cli-tools` datamailer and `/etc/msmtprc` (alerts SES) copied from contabo-b. |
+| **contabo-c** `161.97.85.10` (WG `10.100.0.4`) | website app + singleton worker, `pg-website` primary (slot `website_b_standby`), qna-relay. Healthcheck installed 2026-12-18 (intake 96fdca46) | `SKIP_PG_SHARED=1`, `SKIP_PG_RELAY=1`, `SKIP_PUBLIC_HTTP_CHECKS=1`, backup check **ON** for the live website dump only: `SKIP_BACKUP_CHECKS=0`, `DUMP_DIR=/var/backups/website-primary/coolify/postgres/pg-website/website`, `DUMP_NESTED=1`, `EXPECT_DBS="website"`, `WAL_STACKS=` (explicit empty: pg-website WAL ships via `dtc-website-backup`, which writes no shipper marker, so WAL freshness is not checked here). `dump-website` pages when the newest dump is older than 36 h or missing (`tests/test-dump-nested-live.sh`). `LATENCY_PROBES=` (empty). `CHECK_WEBSITE_WORKER=1` + `CONTENT_CHECKS` `website-worker=http://10.100.0.4:18981/::ok`; `SLOT_CHECK_CONTAINER=pg-website SLOT_CHECKS=website_b_standby`; `WEBSITE_DB_PRIMARY=pg-website` (database target guard, below). Mail: `/etc/relay-monitors.toml` + `/opt/relay-cli-tools` datamailer and `/etc/msmtprc` (alerts SES) copied from contabo-b. |
 | ~~contabo-a~~ `.163` — **retired 2026-12-16, now contabo-ci** (CI runners, no Coolify, no healthcheck cron). Not a dead-man host; its 34 `ci-runner@` slots are watched by `gha-runner-monitor.sh`. Historical role: | Coolify CP + obs (VictoriaMetrics/Logs) + website worker host | **`SKIP_PUBLIC_HTTP_CHECKS=1`** prevents duplicate public pages. **`SKIP_BACKUP_CHECKS=1`** mandatory — dumps/WAL markers are not local (t1146u checks + t1209u false-FAIL storm). Prefer `SKIP_PG_SHARED=1` / `SKIP_PG_RELAY=1` when PG is docker-only on `.141`. **`CHECK_WEBSITE_WORKER=1`** mandatory — the singleton `website-production-worker` lives here; contabo-b leaves it `0` (SKIPs, never pages). |
 
 `install-coolify-healthcheck.sh` never overwrites an existing `/etc/coolify-healthcheck.env`. After install on **contabo-a**, confirm `SKIP_BACKUP_CHECKS=1` is set before enabling mail alerts.
@@ -256,6 +257,47 @@ Enable only on contabo-a (`CHECK_WEBSITE_WORKER=1` in
 `/etc/coolify-healthcheck.env`); contabo-b SKIPs. Verify with
 `bash monitors/tests/test-website-worker-check.sh` (mocked Docker health
 transitions, dedupe, recovery, no secrets, no restart attempts).
+
+## Website database target (2026-12-24)
+
+On 2026-12-15 18:58 UTC the production PgBouncer on contabo-a was recreated by a host-side
+`docker compose up` in its Coolify service directory. Compose read the on-disk `.env` Coolify had
+written at the 8 Dec deploy (`PGB_UPSTREAM_HOST=10.100.0.2`, the old primary on contabo-b). The
+Coolify database already held `pg-website` since the cutover on 14 Dec, but Coolify only rewrites
+that file on its own deploy. Production wrote to the retired database for 7 minutes (329 commits),
+and the worker's deadline sweep there scored a homework early and mailed 142 learners.
+
+`check_website_db_target` (in `coolify-healthcheck.sh`, every 5 min on contabo-c, check name
+`website-db-target`, incident service `website`) pages `dev@dtcdev.click` when, on that host:
+
+- any container, running or stopped, has a `DATABASE_URL` / `READ_DATABASE_URL` for the `website`
+  database whose host is neither the primary (`pg-website:5432`) nor the pooler
+  (`website-pgbouncer-prod:6432`);
+- a pooler for `website` has `PGB_UPSTREAM_HOST`/`PGB_READ_HOST` other than the primary in its
+  container env (what a `docker restart` re-renders), or a running pooler's live `SHOW DATABASES`
+  names another host (what a hand edit or `RELOAD` left);
+- `pg-website` is in recovery or does not answer;
+- no running container has a `DATABASE_URL` for `website` at all.
+
+It reads `docker inspect` (credentials are dropped inside the awk filter; only `host:port/db`
+is logged) and runs two read-only queries by `docker exec` (the pooler console and
+`pg_is_in_recovery()`). It never starts, stops or restarts anything.
+
+Enable only on contabo-c: `WEBSITE_DB_PRIMARY=pg-website` in `/etc/coolify-healthcheck.env`
+(optional knobs in `coolify-healthcheck.env.example`). After a planned primary move, change that
+value in the same step that repoints production. Verify with
+`bash monitors/tests/test-website-db-target.sh`.
+
+When it pages: stop the named container from serving first, then correct every saved copy of the
+target before recreating it. The copies are the Coolify env (production and preview rows), the
+on-disk `/data/coolify/{applications,services}/<uuid>/.env` on the node, and on contabo-c
+`/etc/dtc-vds/{compose.yaml,pool.env,web.env,worker.env}`. Never run `docker compose up` in a
+Coolify service directory without first comparing its `.env` with the Coolify env.
+
+The retired `website` database in `pg-shared` on contabo-b refuses writes since 2026-12-24
+(`ALTER DATABASE website SET default_transaction_read_only = on`), so a wrong target now fails
+loudly instead of accepting production data. Reads and `pg_dump` still work. Undo:
+`ALTER DATABASE website RESET default_transaction_read_only`.
 
 ## Alert noise controls (t1273u/t1274u)
 

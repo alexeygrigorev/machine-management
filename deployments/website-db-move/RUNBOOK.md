@@ -5,7 +5,23 @@ PgBouncer step: website intake `2c77c9e3`, website repo `_docs/runbooks/website-
 Decision (Alexey, 2026-12-08): zero downtime, close monitoring, backup first. Option (a): physical standby on A,
 promoted inside one PgBouncer `PAUSE`. No restart of `pg-shared`, no announced write pause.
 
-## What exists now (built 2026-12-08)
+## Status (2026-12-24): historical, do not run
+
+This runbook describes the 2026-12-08..14 move from contabo-b to contabo-a. It is no longer the live layout:
+
+| Item | Now |
+| --- | --- |
+| Primary | `pg-website` on **contabo-c** (`161.97.85.10`), database `website`, since 2026-12-16 |
+| Production web + worker | on contabo-c, `DATABASE_URL` straight to `pg-website:5432`, no pooler, `READ_DATABASE_URL` empty |
+| `website-pgbouncer-prod` | not running. Coolify service `wktcl8offpggqwei2kqpim0i` still exists (env upstream `pg-website`); a stopped compose copy sits on contabo-c under `/etc/dtc-vds` (profile `rollback`, upstream `pg-website`) |
+| Standby | `pg-website` on contabo-b, slot `website_b_standby` on the primary |
+| `website` in `pg-shared` (contabo-b, `10.100.0.2:5432`) | **retired leftover**, last written 2026-12-15 19:06 UTC. Read-only since 2026-12-24 (`ALTER DATABASE website SET default_transaction_read_only = on`; undo with `RESET`). Not dropped |
+
+`cutover.sh` and `rollback.sh` refuse `DB=website`. Every step below that names `10.100.0.2` as the website
+primary or as a rollback target is history. The guard that pages when production is pointed anywhere but the live
+primary is `website-db-target` in [`monitors/README.md`](../../monitors/README.md#website-database-target-2026-12-24).
+
+## What existed (built 2026-12-08)
 
 | Item | Value |
 | --- | --- |

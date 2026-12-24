@@ -12,6 +12,14 @@
 # (the promoted target must then be rebuilt). The script does exactly that if any step after promote fails.
 # Runbook: deployments/website-db-move/RUNBOOK.md
 set -uo pipefail
+# RETIRED 2026-12-16: the website primary is pg-website on contabo-c and production reaches it directly; the
+# `website` database left in pg-shared on contabo-b is a read-only leftover (default_transaction_read_only=on since
+# 2026-12-24). Running this against production would point it at a retired database, as the stale pooler env did
+# on 2026-12-15. Kept as the record of the 2026-12 move; it refuses DB=website.
+if [[ "${DB:-website}" == website && "${I_KNOW_THE_WEBSITE_PRIMARY_MOVED_TO_CONTABO_C:-}" != yes ]]; then
+  echo "ABORT: retired script: the website primary is pg-website on contabo-c (see RUNBOOK.md, 'Status')." >&2
+  exit 64
+fi
 MODE="${MODE:-check}"
 DB="${DB:-website}"                          # PgBouncer database name = Postgres database name
 PGB_FILTER="${PGB_FILTER:-website-pgbouncer-prod}"

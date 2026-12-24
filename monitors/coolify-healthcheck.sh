@@ -27,6 +27,12 @@
 #      stays a supported Coolify redeploy / fenced rollout, never a blind
 #      `docker start`. 2026-12-14 the worker ran unhealthy 12:36-13:17 CET
 #      with a stale jobs_worker heartbeat and no page; this check pages it.
+#   7. Website database target (WEBSITE_DB_PRIMARY=pg-website, website host
+#      only): every container's saved DATABASE_URL / PgBouncer upstream for
+#      the production website database, and a running pooler's live config,
+#      must be the live primary, and that primary must not be in recovery.
+#      2026-12-15 a pooler recreated from a stale .env sent production
+#      writes to the retired database for 7 minutes.
 #
 # Alerting: on failure, sends email to ALERT_TO (default dev@dtcdev.click).
 # Relay checks use direct SES SMTP; other checks use Relay's `alerts` sender,
@@ -1388,6 +1394,124 @@ check_website_worker() {
   FAILED=1; return
 }
 
+# ---- website database target guard (fix-website-stale-pooler, 2026-12-24) ----
+# 2026-12-15 18:58 UTC the production PgBouncer was recreated from a stale
+# on-disk Coolify .env (PGB_UPSTREAM_HOST=10.100.0.2, the retired primary on
+# contabo-b) and production wrote to the old database for 7 minutes. This
+# check pages when anything on this host that serves the production website
+# database is saved or running with a target other than the live primary.
+# Opt-in on the host that runs the website (contabo-c):
+#   WEBSITE_DB_PRIMARY=pg-website       # host name production must reach
+# Optional: WEBSITE_DB_PRIMARY_PORT (5432), WEBSITE_DB_NAME (website),
+# WEBSITE_DB_POOLER (website-pgbouncer-prod, listens on 6432),
+# WEBSITE_DB_PRIMARY_CONTAINER (default: WEBSITE_DB_PRIMARY), WEBSITE_DB_PGUSER.
+# It reads, for every container (running or stopped, since a stopped one is
+# one `docker start` away):
+#   - DATABASE_URL / READ_DATABASE_URL naming the website database: the host
+#     must be the primary or the pooler;
+#   - a pooler (PGB_DB_NAME = the website database): PGB_UPSTREAM_HOST/PORT
+#     and PGB_READ_HOST/PORT must be the primary, and for a running pooler
+#     every live `SHOW DATABASES` row of that database too (the config a
+#     RELOAD or a hand edit left behind);
+# and that the primary container is not in recovery. Credentials never leave
+# the awk filter: only host:port and database name are kept.
+website_db_target_records() {
+  local ids
+  ids="$(docker ps -aq 2>/dev/null)" || return 1
+  [[ -n "${ids//[[:space:]]/}" ]] || return 0
+  # shellcheck disable=SC2086
+  docker inspect -f '@@c {{.Name}} {{.State.Status}}{{"\n"}}{{range .Config.Env}}{{println .}}{{end}}' $ids 2>/dev/null |
+    awk '
+      function clean(v) { return (v ~ /^[A-Za-z0-9._:-]+$/) ? v : "?" }
+      function flush() {
+        if (pdb != "") {
+          print name "|" st "|PGB_UPSTREAM|" clean(uh ":" (up == "" ? "5432" : up)) "|" clean(pdb)
+          if (rh != "" || rp != "") print name "|" st "|PGB_READ|" clean(rh ":" (rp == "" ? "5432" : rp)) "|" clean(pdb)
+        }
+        pdb = ""; uh = ""; up = ""; rh = ""; rp = ""
+      }
+      /^@@c / { flush(); name = $2; sub(/^\//, "", name); name = clean(name); st = clean($3); next }
+      /^(READ_)?DATABASE_URL=postgres(ql)?:\/\// {
+        key = $0; sub(/=.*/, "", key)
+        v = $0; sub(/^[A-Z_]+=[a-z]+:\/\//, "", v); sub(/^.*@/, "", v); sub(/[?#].*$/, "", v)
+        n = index(v, "/"); hp = n ? substr(v, 1, n - 1) : v; db = n ? substr(v, n + 1) : ""
+        if (hp !~ /:[0-9]+$/) hp = hp ":5432"
+        print name "|" st "|" key "|" clean(hp) "|" clean(db)
+        next
+      }
+      /^PGB_DB_NAME=/ { pdb = substr($0, 13); next }
+      /^PGB_UPSTREAM_HOST=/ { uh = substr($0, 19); next }
+      /^PGB_UPSTREAM_PORT=/ { up = substr($0, 19); next }
+      /^PGB_READ_HOST=/ { rh = substr($0, 15); next }
+      /^PGB_READ_PORT=/ { rp = substr($0, 15); next }
+      END { flush() }'
+}
+
+check_website_db_target() {
+  local name="website-db-target"
+  local primary="${WEBSITE_DB_PRIMARY:-}"
+  if [[ -z "$primary" ]]; then
+    log "SKIP check=${name} (WEBSITE_DB_PRIMARY unset; enable only on the website host)"
+    return
+  fi
+  local port="${WEBSITE_DB_PRIMARY_PORT:-5432}" db="${WEBSITE_DB_NAME:-website}"
+  local pooler="${WEBSITE_DB_POOLER:-website-pgbouncer-prod}"
+  local pcontainer="${WEBSITE_DB_PRIMARY_CONTAINER:-$primary}"
+  local want="${primary}:${port}" records
+  if ! command -v docker >/dev/null 2>&1 || ! records="$(website_db_target_records)"; then
+    log "FAIL check=${name}: cannot list containers on $(hostname)"
+    send_alert "$name" "FAIL" "Cannot verify the website database target on $(hostname): docker is missing or not answering."
+    FAILED=1; return
+  fi
+  local bad="" consumers=0 poolers="" cname cstatus key target cdb
+  while IFS='|' read -r cname cstatus key target cdb; do
+    [[ -n "$cname" ]] || continue
+    case "$key" in
+      DATABASE_URL|READ_DATABASE_URL)
+        [[ "$cdb" == "$db" || "$cdb" == "${db}_session" || "$cdb" == "${db}_replica" ]] || continue
+        [[ "$cstatus" == "running" ]] && consumers=$((consumers + 1))
+        [[ "$target" == "$want" || "$target" == "${pooler}:6432" ]] ||
+          bad="${bad} ${cname}(${cstatus}):${key}->${target}/${cdb};"
+        ;;
+      PGB_UPSTREAM|PGB_READ)
+        [[ "$cdb" == "$db" ]] || continue
+        [[ "$target" == "$want" ]] || bad="${bad} ${cname}(${cstatus}):${key}->${target};"
+        [[ "$key" == "PGB_UPSTREAM" && "$cstatus" == "running" ]] && poolers="${poolers} ${cname}"
+        ;;
+    esac
+  done <<< "$records"
+  local pc out rc row rname rhost rport rdb
+  for pc in $poolers; do
+    out="$(docker exec "$pc" psql -h /tmp -p 6432 -U pgb_stats -d pgbouncer -XAt -F'|' -c 'SHOW DATABASES' 2>&1)" && rc=0 || rc=$?
+    if [[ "$rc" -ne 0 ]]; then
+      bad="${bad} ${pc}:live config unreadable (rc=${rc});"
+      continue
+    fi
+    while IFS='|' read -r rname rhost rport rdb _; do
+      [[ "$rdb" == "$db" ]] || continue
+      [[ "${rhost}:${rport}" == "$want" ]] || bad="${bad} ${pc}:live ${rname}->${rhost}:${rport};"
+    done <<< "$out"
+  done
+  out="$(docker exec "$pcontainer" psql -U "${WEBSITE_DB_PGUSER:-${PGUSER_SHARED:-pgadmin}}" -d postgres -XtAc 'SELECT pg_is_in_recovery()' 2>&1)" && rc=0 || rc=$?
+  out="$(printf '%s' "$out" | tr -d '[:space:]' | cut -c1-120)"
+  if [[ "$rc" -ne 0 ]]; then
+    bad="${bad} primary ${pcontainer} did not answer (rc=${rc}): ${out};"
+  elif [[ "$out" != "f" ]]; then
+    bad="${bad} ${pcontainer} is in recovery (a standby, not the primary);"
+  fi
+  if [[ "$consumers" -eq 0 ]]; then
+    bad="${bad} no running container has a DATABASE_URL for '${db}' (wrong host for this check, or the website is down);"
+  fi
+  if [[ -n "$bad" ]]; then
+    bad="$(printf '%s' "$bad" | tr -s ' ' | cut -c1-900)"
+    log "FAIL check=${name}: expected ${want}:${bad}"
+    send_alert "$name" "FAIL" "Website database target on $(hostname) is not the live primary ${want}:${bad} On 2026-12-15 a pooler recreated with a stale target wrote production data to the retired database. Stop the listed container from serving, correct its saved definition (Coolify env, compose/env file), then recreate. Runbook: machine-management monitors/README.md, 'Website database target'."
+    FAILED=1; return
+  fi
+  log "OK check=${name}: ${consumers} running consumer(s) and$( [[ -n "$poolers" ]] && echo "${poolers}" || echo " no running pooler" ) target ${want}; ${pcontainer} is primary"
+  mark_ok "$name"
+}
+
 # ---- run ----
 # Set SKIP_PG_SHARED=1 / SKIP_PG_RELAY=1 on hosts that cannot reach Postgres
 # (e.g. contabo-a when PG is docker-only on contabo-b).
@@ -1489,6 +1613,10 @@ check_created_containers
 # Website production worker: independent out-of-process Docker watch.
 # Enable only on the worker host (contabo-a: CHECK_WEBSITE_WORKER=1).
 check_website_worker
+
+# Website database target guard: enable only on the website host
+# (contabo-c: WEBSITE_DB_PRIMARY=pg-website).
+check_website_db_target
 
 if [[ "${SKIP_BACKUP_CHECKS:-0}" == "1" ]]; then
   if [[ "${SKIP_BACKUP_CHECKS_AUTO:-0}" == "1" ]]; then
@@ -1596,6 +1724,7 @@ prune_stale_checks() {
   valid_checks["aisl-q"]=1
   valid_checks["cmp-callbacks"]=1
   valid_checks["website-worker"]=1
+  valid_checks["website-db-target"]=1
   local sc
   for sc in ${STANDBY_CHECKS:-}; do valid_checks["pgstandby-${sc%%=*}"]=1; done
   for sc in ${SLOT_CHECKS:-}; do valid_checks["pgslot-${sc%%:*}"]=1; done

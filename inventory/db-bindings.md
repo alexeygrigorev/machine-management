@@ -35,6 +35,11 @@ Prod serving intact: `courses` 200, apex/`www`/`prod.aishippinglabs` 200,
 
 ## DATABASE_URL bindings (unchanged by this turn — still prod DBs by design)
 
+> Superseded for the website (2026-12-24): production `website` lives in `pg-website` on contabo-c
+> since 2026-12-16; the `website` database at `10.100.0.2` is a read-only retired copy. `website-staging`
+> uses `website_dev` through `website-pgbouncer-dev`. Current layout:
+> `deployments/website-db-move/RUNBOOK.md`, "Status". The table below is the 2026-10 record.
+
 | Object | User/host/db |
 |---|---|
 | `cmp-staging` svc | `cmp_app` @ `10.100.0.2` / `cmp` |
