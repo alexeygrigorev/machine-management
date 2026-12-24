@@ -43,7 +43,8 @@ export BOOTSTRAP_IDENTITY="$HOME/.ssh/id_contabo"
 
 Current Contabo Coolify inventory (also in `inventory/hosts.md`):
 
-- **169.58.119.163** — primary Coolify UI (`contabo-a`)
+- **77.216.178.4** — primary Coolify UI and `coolify-db` (`contabo-ci-2`)
+- **169.58.119.163** — former Coolify UI (`contabo-a`, now CI runners)
 - **169.58.124.141** — second node (`contabo-b`)
 
 ## What the bootstrap does (gist-aligned)

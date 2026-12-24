@@ -180,8 +180,10 @@ after the 02:30 pg dumps and 03:30 CP bundles) and:
    `/var/backups/coolify-postgres-base/*.tar.gz` (re-nested into the S3 key
    layout `coolify/postgres/<stack>/<db|base>/Y/M/D/`), the WAL outbox
    `/var/backups/coolify-wal-outbox/coolify/postgres/` (fed per minute by
-   `coolify-wal-shipper.sh`, already nested), and both hosts'
-   `/var/backups/coolify-cp/` → `coolify/control-plane/<host-id>/Y/M/D/`.
+   `coolify-wal-shipper.sh`, already nested), and
+   `/var/backups/coolify-cp/` from `contabo-ci-2` (live control plane, read
+   with `sudo -n rsync`; fails if no `coolify-db` dump is younger than 36 h),
+   `contabo-a` and `contabo-b` → `coolify/control-plane/<host-id>/Y/M/D/`.
    WARN if the newest mirrored WAL is >36 h old; then prunes the contabo-b
    outbox to 3 days (`sudo -n find … -delete`). Previously this step was
    `aws s3 sync` with `storagebox-mirror-reader`, which re-downloaded every
@@ -306,12 +308,14 @@ production restore so the next dump matches the restored state.
 
 ## Control-plane backups (Coolify CP itself — live since 2026-10-22)
 
-Each CP host (`contabo-a` .163, `contabo-b` .141) runs
+The live control plane (`coolify-db`) runs on `contabo-ci-2`
+(`77.216.178.4`, host id `contabo-ci-2`). `contabo-a` and `contabo-b` run the
+same job with `CP_ROLE=remote-node` (host bundle, no database). Each host runs
 `/usr/local/sbin/coolify-cp-backup.sh` nightly at `30 3 * * *`
 Europe/Berlin (`/etc/cron.d/coolify-cp-backup`):
 
 ```
-s3://<BACKUP_BUCKET>/coolify/control-plane/<contabo-a-163|contabo-b-141>/YYYY/MM/DD/coolify-db-<host>-<STAMP>.dump.gz
+s3://<BACKUP_BUCKET>/coolify/control-plane/<contabo-ci-2|contabo-a-163|contabo-b-141>/YYYY/MM/DD/coolify-db-<host>-<STAMP>.dump.gz
 s3://<BACKUP_BUCKET>/coolify/control-plane/<host>/YYYY/MM/DD/coolify-deploy-inputs-<host>-<STAMP>.json   (sanitized, plaintext)
 s3://<BACKUP_BUCKET>/coolify/control-plane/<host>/YYYY/MM/DD/coolify-cp-bundle-<host>-<STAMP>.tar.gz.gpg  (gpg-AES256)
 ```
@@ -364,7 +368,7 @@ Isolated restore drill (operator box only, never on a CP host —
 loopback-only throwaway Postgres, destroys container+volume+workdir after):
 
 ```bash
-./contingency/coolify-cp-restore.sh --host-id contabo-a-163 [--date 2026/10/23] [--port 55439]
+./contingency/coolify-cp-restore.sh --host-id contabo-ci-2 [--date 2026/12/24] [--port 55439]
 # → downloads 3 objects, verifies TOC + bundle checklist, restores into
 #   throwaway postgres:15-alpine (pinned digest), cross-checks metadata
 #   counts vs manifest, prints measured phases + RECOVERY_OK
@@ -374,7 +378,7 @@ Proven 2026-10-23: `contabo-a-163` RECOVERY_OK in 14 s (1 app, 4 services,
 3 PG, 2 servers, auto_update=f, manifest MATCH); `contabo-b-141`
 RECOVERY_OK in 13 s (empty CP + bridge=present, MATCH).
 
-Coolify auto-update is **OFF** on both CP hosts
+Coolify auto-update was set **OFF** on the original CP hosts
 (`instance_settings.is_auto_update_enabled=false`); upgrades are manual.
 
 ## CDC: backup base + replay (t1037u, post-cutover)
@@ -441,7 +445,8 @@ After retiring the empty secondary Coolify on contabo-b (MM PR23), set its
 firewall, proxy and TLS reconstruction bundles and running-image manifests.
 It omits only the retired control-plane database and declares the role in its
 manifest. It refuses remote-node mode if a control-plane DB container exists.
-The primary on contabo-a stays `control-plane` and retains its mandatory DB dump.
+The primary on contabo-ci-2 stays `control-plane` and retains its mandatory DB dump
+(it moved off contabo-a, which is now `remote-node` too).
 The final encrypted secondary metadata/SQL backup remains under
 `/var/backups/fable-secondary-coolify-20261110T171856Z.tar.gz.gpg`; Docker volumes
 are retained. Do not restore a second authoritative controller on contabo-b.

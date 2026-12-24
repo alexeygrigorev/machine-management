@@ -92,6 +92,11 @@ dest="${*: -1}"
 if [[ "$*" == *"contabo-b:/var/backups/coolify-postgres/"* ]]; then
   printf 'hello-dump' > "${dest%/}/website-pg-shared-20261208T0230+0100.dump.gz"
   [[ "${WITH_PREMIG:-0}" == "1" ]] && printf 'x' > "${dest%/}/website-premig-20261214T155119Z.dump.gz"
+elif [[ "$*" == *"contabo-ci-2:/var/backups/coolify-cp/"* ]]; then
+  [[ "$*" == *"--rsync-path=sudo -n rsync"* ]] || exit 23
+  if [[ "${NO_CP_DUMP:-0}" != "1" ]]; then
+    head -c 4096 /dev/zero > "${dest%/}/coolify-db-contabo-ci-2-20261224T0330+0100.dump.gz"
+  fi
 elif [[ "$*" == *"contabo-obs:/data/umami/"* ]]; then
   printf 'umami-dump-bytes' > "${dest%/}/20261220T012301Z.dump"
   printf 'deadbeef\n' > "${dest%/}/20261220T012301Z.verified"
@@ -226,6 +231,29 @@ elif grep -q "ERROR: rsync failed for control-plane contabo-a-163 (rc=23)" "$TMP
   pass "T9 CP rsync with nothing staged still fails"
 else
   fail "T9 assertions failed"; cat "$TMP/t9.out"
+fi
+
+# T10: live control-plane dump is mirrored from contabo-ci-2 via sudo rsync
+CP_OUT="$TMP/sb/s3/coolify/control-plane/contabo-ci-2/2026/12/24/coolify-db-contabo-ci-2-20261224T0330+0100.dump.gz"
+: > "$MAILBOX"
+if bash "$SYNC" >"$TMP/t10.out" 2>&1 \
+  && grep -q "rsync ok control-plane contabo-ci-2 (1 staged)" "$TMP/t10.out" \
+  && [[ -f "$CP_OUT" && ! -s "$MAILBOX" ]]; then
+  pass "T10 contabo-ci-2 coolify-db dump mirrored"
+else
+  fail "T10 contabo-ci-2 dump not mirrored"; cat "$TMP/t10.out"; cat "$MAILBOX"
+fi
+
+# T11: no fresh coolify-db dump from the live control plane -> failure + 1 alert
+rm -rf "$TMP"/staging/cp-contabo-ci-2
+: > "$MAILBOX"
+if NO_CP_DUMP=1 bash "$SYNC" >"$TMP/t11.out" 2>&1; then
+  fail "T11 expected failure without a fresh coolify-db dump"
+elif grep -q "no coolify-db dump younger than 36h from contabo-ci-2" "$TMP/t11.out" \
+  && [[ "$(grep -c -- "---MAIL-END---" "$MAILBOX" || true)" -eq 1 ]]; then
+  pass "T11 missing control-plane dump fails the run and alerts"
+else
+  fail "T11 assertions failed"; cat "$TMP/t11.out"; cat "$MAILBOX"
 fi
 
 echo "=== $PASS passed, $FAILN failed ==="

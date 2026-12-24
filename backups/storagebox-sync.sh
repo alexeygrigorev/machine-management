@@ -20,13 +20,14 @@
 #   contabo-b:/var/backups/coolify-wal-outbox/coolify/postgres/
 #     (nested; fed per-minute by coolify-wal-shipper.sh's outbox copy)
 #     -> coolify/postgres/            (direct rsync)
-#   contabo-{a,b}:/var/backups/coolify-cp/                   (control-plane)
+#   contabo-ci-2:/var/backups/coolify-cp/  (control plane: coolify-db dump)
+#   contabo-{a,b}:/var/backups/coolify-cp/ (retired nodes: host bundles)
 #     -> coolify/control-plane/<host-id>/<YYYY>/<MM>/<DD>/<file>
 #
 # Steps (each logged; exit 0 only if ALL succeed):
 #   1) dumps from contabo-b (pg-shared/pg-relay) + contabo-obs (pg-umami),
 #      basebackup + WAL outbox from contabo-b (WAL age-checked)
-#   2) control-plane bundles from contabo-a and contabo-b
+#   2) control-plane dumps/bundles from contabo-ci-2, contabo-a and contabo-b
 #   3) prune the 3-day WAL outbox on contabo-b (S3 leg retains 30d)
 #   4) edge/acme-backup.sh  (fetch + GPG-encrypt Traefik acme.json, both hosts)
 #   5) prune-storagebox.sh --apply (legacy areas + mirror + edge-tls, 30d)
@@ -43,12 +44,14 @@ set -euo pipefail
 
 STORAGEBOX_ROOT="${STORAGEBOX_ROOT:-$HOME/storagebox/backups}"
 STAGING_ROOT="${STAGING_ROOT:-$HOME/.local/state/storagebox-sync}"
+CP_HOST="${CP_HOST:-contabo-ci-2}"   # live Coolify control plane (coolify-db)
 CP_A_HOST="${CP_A_HOST:-contabo-a}"
 CP_B_HOST="${CP_B_HOST:-contabo-b}"
 DUMP_UMAMI_HOST="${DUMP_UMAMI_HOST:-contabo-obs}"   # pg-umami origin (umami-archive on contabo-obs)
 DUMP_UMAMI_DIR="${DUMP_UMAMI_DIR:-/data/umami}"
 DUMP_UMAMI_RSYNC_PATH="${DUMP_UMAMI_RSYNC_PATH:-sudo -n rsync}"
 DUMP_B_HOST="${DUMP_B_HOST:-contabo-b}"   # primary pg_dump origin (pg-shared + pg-relay)
+CP_HOST_ID="${CP_HOST_ID:-contabo-ci-2}"
 CP_A_HOST_ID="${CP_A_HOST_ID:-contabo-a-163}"
 CP_B_HOST_ID="${CP_B_HOST_ID:-contabo-b-141}"
 OUTBOX_KEEP_DAYS="${OUTBOX_KEEP_DAYS:-3}"
@@ -268,12 +271,16 @@ elif (( $(printf '%.0f' "$newest_wal") < $(date -d '36 hours ago' +%s) )); then
   log "WARN: newest mirrored WAL segment is older than 36h — check the shipper outbox on contabo-b"
 fi
 
-# 2) control-plane bundles (flat on each host) -> staging -> nested tree
-for spec in "${CP_A_HOST}:${CP_A_HOST_ID}" "${CP_B_HOST}:${CP_B_HOST_ID}"; do
-  host="${spec%%:*}" host_id="${spec##*:}"
+# 2) control-plane files (flat on each host) -> staging -> nested tree
+# The live control plane keeps its dump dir root-only (the host also runs CI
+# runners), so that one source is read through sudo.
+for spec in "${CP_HOST}:${CP_HOST_ID}:sudo -n rsync" \
+            "${CP_A_HOST}:${CP_A_HOST_ID}:rsync" "${CP_B_HOST}:${CP_B_HOST_ID}:rsync"; do
+  IFS=: read -r host host_id remote_rsync <<<"$spec"
   CP_STAGE="$(stage_dir "cp-$host_id")"
   cp_rc=0
-  rsync -a --timeout=900 --include='*.dump.gz' --include='*.tar.gz.gpg' --include='*.json' \
+  rsync -a --timeout=900 --rsync-path="$remote_rsync" \
+      --include='*.dump.gz' --include='*.tar.gz.gpg' --include='*.json' \
       --exclude='*' "${host}:/var/backups/coolify-cp/" "$CP_STAGE/" || cp_rc=$?
   cp_staged="$(find "${CP_STAGE%/}/" -type f | wc -l)"
   if [[ "$cp_rc" -eq 0 ]]; then
@@ -286,6 +293,12 @@ for spec in "${CP_A_HOST}:${CP_A_HOST_ID}" "${CP_B_HOST}:${CP_B_HOST_ID}"; do
     err "rsync failed for control-plane ${host_id} (rc=${cp_rc})"
   fi
   map_flat "$CP_STAGE" cp "$host_id"
+  # A successful pull is not enough for the live control plane: a stopped dump
+  # job leaves old files behind, so require a coolify-db dump younger than 36h.
+  if [[ "$host_id" == "$CP_HOST_ID" ]] \
+      && [[ -z "$(find "${CP_STAGE%/}/" -type f -name "coolify-db-${host_id}-*.dump.gz" -size +1k -mmin -2160)" ]]; then
+    err "no coolify-db dump younger than 36h from ${host_id}"
+  fi
 done
 
 # Bound the staging areas (the real retention lives on Storagebox + S3).
