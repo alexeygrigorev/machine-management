@@ -139,7 +139,23 @@ then invalidated by Postgres; drop it with `pg_drop_replication_slot('website_a_
 Rollback window: until Alexey/orchestrator closes it (suggest 48 h). Then on B `DROP SUBSCRIPTION website_rev`
 (drops the slot on A too) and lift the migration freeze. B's `website` DB is kept, not dropped.
 
-## Backups after the cutover (plan; do the same night)
+## Backups after the cutover: state on 2026-12-24
+
+The primary now runs on **contabo-c** (not A; A was retired 2026-12-16), so the plan below was carried out there
+with `/usr/local/sbin/dtc-website-backup` instead of the `coolify-*` scripts. Details: `backups/README.md`,
+"Live website DB".
+
+| Plan item | State |
+| --- | --- |
+| 1 WAL archive | done on contabo-c: per-minute `dtc-website-backup wal` to S3 `coolify/postgres/pg-website/wal/`. No WAL freshness alert yet |
+| 2 Nightly dump + `EXPECT_DBS` | done: 02:30 dump on contabo-c; healthcheck `dump-website` runs on contabo-c since 2026-12-24 (`DUMP_NESTED=1`) |
+| 2 `rds-export` repoint | done 2026-12-24: Hetzner crontab reads `contabo-c:/var/backups/website-primary/.../website-pg-website-*.dump.gz` |
+| 3 Weekly base backup | done on contabo-c (Sunday 03:00). No PITR replay drill of it yet. The weekly dump-restore drill (`contingency/weekly-fast-pg-raise.sh`) reads the `pg-website` dump since 2026-12-24 |
+| 4 Storagebox mirror | done 2026-12-24: `backups/storagebox-sync.sh` step 1d pulls from contabo-c (rsync, not S3) |
+| B's nightly dump of `website` | stopped 2026-12-24: `website` removed from `PG_SHARED_DBS` and from the healthcheck `EXPECT_DBS` on B |
+| 5 Leftover copies | B still holds `website` in `pg-shared` (no clients, subscription `dtc_website_back` enabled but with no slot on the primary). Not dropped; decision for Alexey |
+
+## Backups after the cutover (original plan, kept for reference)
 
 Before the cutover nothing changes: B's nightly `coolify-pg-dump` (02:30), `coolify-wal-shipper` and weekly base
 backup keep covering `website`, and `pg-website` is a byte copy of B. After the cutover:

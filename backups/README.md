@@ -18,7 +18,8 @@ panel Auto-Backup (out of scope for DR).
 
 | Stack | Databases | Container / port |
 |-------|-----------|------------------|
-| **pg-shared** | `aisl`, `website`, `biz_metrics` (one instance, separate DB names; `cmp` dropped 2026-12-14, see Final CMP dump) | `PG_SHARED_CONTAINER` (or TCP `PGHOST_SHARED:PGPORT_SHARED`) |
+| **pg-shared** | `aisl`, `biz_metrics` (one instance, separate DB names; `cmp` dropped 2026-12-14, see Final CMP dump; `website` removed from the dump set 2026-12-24, see Live website DB) | `PG_SHARED_CONTAINER` (or TCP `PGHOST_SHARED:PGPORT_SHARED`) |
+| **pg-website** (contabo-c) | `website` (the LIVE DTC website DB, incl. the `courses_*` tables) | container `pg-website`; dumped by `/usr/local/sbin/dtc-website-backup`, not by `coolify-pg-dump.sh` |
 | **pg-relay** | `relay`, `relay_dev` (own instance, never shared) | `PG_RELAY_CONTAINER` (or TCP `PGHOST_RELAY:PGPORT_RELAY`) |
 | **pg-umami** (contabo-a) | `umami` (Umami analytics, ~18 MB live; Coolify service `postgresql` in resource `umami-analytics`) | `PG_UMAMI_CONTAINER` (or TCP `PGHOST_UMAMI:PGPORT_UMAMI`) |
 
@@ -183,7 +184,11 @@ after the 02:30 pg dumps and 03:30 CP bundles) and:
    `coolify-wal-shipper.sh`, already nested), and
    `/var/backups/coolify-cp/` from `contabo-ci-2` (live control plane, read
    with `sudo -n rsync`; fails if no `coolify-db` dump is younger than 36 h),
-   `contabo-a` and `contabo-b` → `coolify/control-plane/<host-id>/Y/M/D/`.
+   `contabo-a` and `contabo-b` → `coolify/control-plane/<host-id>/Y/M/D/`,
+   and the live website DB tree from contabo-c
+   `/var/backups/website-primary/coolify/postgres/pg-website/` (dumps,
+   base backups, WAL; already nested) → `coolify/postgres/pg-website/`
+   (fails if no `website` dump is younger than 36 h; see Live website DB).
    WARN if the newest mirrored WAL is >36 h old; then prunes the contabo-b
    outbox to 3 days (`sudo -n find … -delete`). Previously this step was
    `aws s3 sync` with `storagebox-mirror-reader`, which re-downloaded every
@@ -206,6 +211,49 @@ installed cron — see the t1143u backup-copies report for a verified run.
 Staleness dead-man: `monitors/storagebox-staleness-check.sh` (36h, pages
 `dev@dtcdev.click` via the `alerts` msmtp account);
 install with `./monitors/install-storagebox-staleness-check.sh`.
+
+## Live website DB (pg-website on contabo-c)
+
+The DTC website database `website` is served by primary `pg-website` on
+**contabo-c** (`161.97.85.10`) since 2026-12-16 (it left `pg-shared` on
+contabo-b on 2026-12-14, see `deployments/website-db-move/RUNBOOK.md`).
+`/usr/local/sbin/dtc-website-backup` on contabo-c (`/etc/cron.d/dtc-website-backup`,
+Europe/Berlin) writes, uploads to S3 and keeps 3 days locally under
+`/var/backups/website-primary/coolify/postgres/pg-website/`:
+
+```
+website/YYYY/MM/DD/website-pg-website-<STAMP>.dump.gz   daily 02:30 (pg_dump -Fc | gzip)
+base/YYYY/MM/DD/pg-website-<STAMP>-{base.tar.gz,pg_wal.tar.gz,backup_manifest.gz}   Sunday 03:00
+wal/YYYY/MM/DD/<segment>.gz                             every minute
+```
+
+Consumers (all repointed 2026-12-24; before that they read the copy left on
+contabo-b or the retired contabo-a, and stayed green on old data):
+
+| Consumer | Where | Reads |
+|----------|-------|-------|
+| Storagebox mirror | Hetzner `storagebox-sync.sh` step 1d | the whole tree → `~/storagebox/backups/s3/coolify/postgres/pg-website/`; the run fails (alert, stale `.last-sync`) without a `website` dump younger than 36 h |
+| Freshness alert | contabo-c `coolify-healthcheck.sh`, check `dump-website` | `DUMP_DIR=…/pg-website/website`, `DUMP_NESTED=1`, `EXPECT_DBS=website`; pages at 36 h |
+| Weekly restore drill | Hetzner `weekly-fast-pg-raise.sh`, Sunday 05:30 | newest mirrored `pg-website/website` dump; live counts from container `pg-website` on contabo-c |
+| SQLite export | Hetzner crontab `rds-export-website-contabo` 20:00 | `contabo-c:…/pg-website/website/*/*/*/website-pg-website-*.dump.gz` (newest) → `~/prod/rds-export/website` |
+
+The separate cron `/etc/cron.d/dtc-website-mirror` (unversioned, pulled the
+same tree from **contabo-a**) is retired: contabo-a stopped producing files
+on 2026-12-16 when the primary moved to contabo-c, and the job kept exiting
+0 on the unchanged source, so the Storagebox had no website dump newer than
+2026-12-16 until 2026-12-24.
+
+contabo-b still holds a copy of `website` in `pg-shared` (no clients). It is
+not dumped any more (`PG_SHARED_DBS="aisl biz_metrics"`). Dropping that
+database is a separate decision; nothing here drops it.
+
+The weekly stored-backup drill (`contingency/weekly-fast-pg-raise.sh`)
+restores `website` from this mirrored dump and compares key-table counts with
+`pg-website` on contabo-c.
+
+Not covered yet: WAL freshness of `pg-website` has no alert (the shipper
+writes no `last-success` marker), and the base backup + WAL of `pg-website`
+have never been replayed in a PITR drill.
 
 ## Umami analytics backup (contabo-a, live since 2026-12-11)
 
@@ -302,7 +350,7 @@ production restore so the next dump matches the restored state.
 | `coolify-wal-archive.sh` | SUPERSEDED by the shipper (kept for reference): direct-upload helper that cannot run inside the Coolify PG container (no aws binary, no mounts) |
 | `coolify-wal-enable.sh` | stages `archive_mode=on` etc. via ALTER SYSTEM; NEVER restarts (operator window) |
 | `coolify-pg-replay.sh` | throwaway-DB replay drill: dump→restore or base+WAL PITR, census + timing |
-| `storagebox-sync.sh` | **Hetzner** daily job: contabo-direct rsync (dumps from contabo-b + pg-umami from contabo-a, basebackups, WAL outbox, control-plane) → `~/storagebox/backups/s3/…` (S3 key layout, no S3 reads), then `edge/acme-backup.sh`, then `prune-storagebox.sh --apply`; tightens perms; writes `s3/.last-sync` |
+| `storagebox-sync.sh` | **Hetzner** daily job: contabo-direct rsync (dumps from contabo-b + pg-umami from contabo-obs, basebackups, WAL outbox, live website DB tree from contabo-c, control-plane) → `~/storagebox/backups/s3/…` (S3 key layout, no S3 reads), then `edge/acme-backup.sh`, then `prune-storagebox.sh --apply`; tightens perms; writes `s3/.last-sync` |
 | `storagebox-sync.cron` | `30 4 * * *` Europe/Berlin entry (one hour after CP bundles) |
 | `install-storagebox-sync.sh` | Hetzner installer (copies 4 scripts to `/usr/local/sbin`, installs daily sync + monthly umami-archive crons) |
 
