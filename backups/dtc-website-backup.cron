@@ -1,0 +1,5 @@
+TZ=Europe/Berlin
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+30 2 * * * root /usr/local/sbin/dtc-website-backup website >> /var/log/dtc-website-backup.log 2>&1
+0 3 * * 0 root /usr/local/sbin/dtc-website-backup base >> /var/log/dtc-website-backup.log 2>&1
+* * * * * root /usr/local/sbin/dtc-website-backup wal >> /var/log/dtc-website-backup.log 2>&1
