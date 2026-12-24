@@ -96,7 +96,7 @@ DUMP_DIR="${DUMP_DIR:-/var/backups/coolify-postgres}"
 # contabo-c since 2026-12-16. The copy left in pg-shared on contabo-b has no
 # clients, and its nightly dump kept dump-website green for 8 days while the
 # live dump had no freshness check at all. contabo-c checks the live dump:
-#   SKIP_BACKUP_CHECKS=0 EXPECT_DBS=website DUMP_NESTED=1 WAL_STACKS=
+#   SKIP_BACKUP_CHECKS=0 EXPECT_DBS=website DUMP_NESTED=1 WAL_STACKS=pg-website
 #   DUMP_DIR=/var/backups/website-primary/coolify/postgres/pg-website/website
 EXPECT_DBS="${EXPECT_DBS:-aisl relay}"
 # DUMP_NESTED=1: dumps live in date subdirectories (<DUMP_DIR>/YYYY/MM/DD/, the
@@ -115,8 +115,9 @@ RETIRED_DUMP_DBS="${RETIRED_DUMP_DBS-cmp}"   # explicit empty = none retired
 # Nightly dump at 02:30 Berlin → stale if newest artifact older than ~36h
 DUMP_STALE_SECONDS="${DUMP_STALE_SECONDS:-129600}"
 WAL_STATE_DIR="${WAL_SHIPPER_STATE_DIR:-/var/lib/coolify-wal-shipper}"
-# Explicit empty (WAL_STACKS=) = no shipper marker on this host (contabo-c:
-# pg-website WAL is shipped by dtc-website-backup, which writes none).
+# Explicit empty (WAL_STACKS=) = no shipper marker on this host, run no WAL
+# check. contabo-c sets WAL_STACKS=pg-website: backups/dtc-website-backup.sh
+# writes last-success-pg-website after each verified upload.
 WAL_STACKS="${WAL_STACKS-pg-shared}"
 # archive_timeout=300 + shipper */1min → alert if last success > 20 min
 WAL_STALE_SECONDS="${WAL_STALE_SECONDS:-1200}"

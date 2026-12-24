@@ -218,7 +218,9 @@ The DTC website database `website` is served by primary `pg-website` on
 **contabo-c** (`161.97.85.10`) since 2026-12-16 (it left `pg-shared` on
 contabo-b on 2026-12-14, see `deployments/website-db-move/RUNBOOK.md`).
 `/usr/local/sbin/dtc-website-backup` on contabo-c (`/etc/cron.d/dtc-website-backup`,
-Europe/Berlin) writes, uploads to S3 and keeps 3 days locally under
+Europe/Berlin; repo files `dtc-website-backup.sh` + `dtc-website-backup.cron`,
+install and sha256-verify with `./backups/install-dtc-website-backup.sh contabo-c`)
+writes, uploads to S3 and keeps 3 days locally under
 `/var/backups/website-primary/coolify/postgres/pg-website/`:
 
 ```
@@ -234,6 +236,7 @@ contabo-b or the retired contabo-a, and stayed green on old data):
 |----------|-------|-------|
 | Storagebox mirror | Hetzner `storagebox-sync.sh` step 1d | the whole tree → `~/storagebox/backups/s3/coolify/postgres/pg-website/`; the run fails (alert, stale `.last-sync`) without a `website` dump younger than 36 h |
 | Freshness alert | contabo-c `coolify-healthcheck.sh`, check `dump-website` | `DUMP_DIR=…/pg-website/website`, `DUMP_NESTED=1`, `EXPECT_DBS=website`; pages at 36 h |
+| WAL freshness alert | contabo-c `coolify-healthcheck.sh`, check `wal-pg-website` | `/var/lib/coolify-wal-shipper/last-success-pg-website`, written by `dtc-website-backup wal` after each verified upload; pages when older than 20 min unless the archiver is verifiably idle (nothing unarchived, spool empty) |
 | Weekly restore drill | Hetzner `weekly-fast-pg-raise.sh`, Sunday 05:30 | newest mirrored `pg-website/website` dump; live counts from container `pg-website` on contabo-c |
 | SQLite export | Hetzner crontab `rds-export-website-contabo` 20:00 | `contabo-c:…/pg-website/website/*/*/*/website-pg-website-*.dump.gz` (newest) → `~/prod/rds-export/website` |
 
@@ -251,9 +254,8 @@ The weekly stored-backup drill (`contingency/weekly-fast-pg-raise.sh`)
 restores `website` from this mirrored dump and compares key-table counts with
 `pg-website` on contabo-c.
 
-Not covered yet: WAL freshness of `pg-website` has no alert (the shipper
-writes no `last-success` marker), and the base backup + WAL of `pg-website`
-have never been replayed in a PITR drill.
+Not covered yet: the base backup + WAL of `pg-website` have never been
+replayed in a PITR drill.
 
 ## Umami analytics backup (contabo-a, live since 2026-12-11)
 
@@ -350,6 +352,9 @@ production restore so the next dump matches the restored state.
 | `coolify-wal-archive.sh` | SUPERSEDED by the shipper (kept for reference): direct-upload helper that cannot run inside the Coolify PG container (no aws binary, no mounts) |
 | `coolify-wal-enable.sh` | stages `archive_mode=on` etc. via ALTER SYSTEM; NEVER restarts (operator window) |
 | `coolify-pg-replay.sh` | throwaway-DB replay drill: dump→restore or base+WAL PITR, census + timing |
+| `dtc-website-backup.sh` | **contabo-c** backup job of the live website DB (`pg-website`): daily dump, weekly base backup, per-minute WAL → S3 + 3-day local tree; writes the `wal-pg-website` marker |
+| `dtc-website-backup.cron` | its cron entries (02:30 dump, Sunday 03:00 base, every-minute WAL; Europe/Berlin) |
+| `install-dtc-website-backup.sh` | operator-box installer for the two files above; fails unless the installed files are sha256-identical to the repo |
 | `storagebox-sync.sh` | **Hetzner** daily job: contabo-direct rsync (dumps from contabo-b + pg-umami from contabo-obs, basebackups, WAL outbox, live website DB tree from contabo-c, control-plane) → `~/storagebox/backups/s3/…` (S3 key layout, no S3 reads), then `edge/acme-backup.sh`, then `prune-storagebox.sh --apply`; tightens perms; writes `s3/.last-sync` |
 | `storagebox-sync.cron` | `30 4 * * *` Europe/Berlin entry (one hour after CP bundles) |
 | `install-storagebox-sync.sh` | Hetzner installer (copies 4 scripts to `/usr/local/sbin`, installs daily sync + monthly umami-archive crons) |

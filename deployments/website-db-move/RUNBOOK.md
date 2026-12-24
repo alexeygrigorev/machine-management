@@ -163,7 +163,7 @@ with `/usr/local/sbin/dtc-website-backup` instead of the `coolify-*` scripts. De
 
 | Plan item | State |
 | --- | --- |
-| 1 WAL archive | done on contabo-c: per-minute `dtc-website-backup wal` to S3 `coolify/postgres/pg-website/wal/`. No WAL freshness alert yet |
+| 1 WAL archive | done on contabo-c: per-minute `dtc-website-backup wal` to S3 `coolify/postgres/pg-website/wal/` (`backups/dtc-website-backup.sh`). Freshness alert `wal-pg-website` on contabo-c since 2026-12-24 |
 | 2 Nightly dump + `EXPECT_DBS` | done: 02:30 dump on contabo-c; healthcheck `dump-website` runs on contabo-c since 2026-12-24 (`DUMP_NESTED=1`) |
 | 2 `rds-export` repoint | done 2026-12-24: Hetzner crontab reads `contabo-c:/var/backups/website-primary/.../website-pg-website-*.dump.gz` |
 | 3 Weekly base backup | done on contabo-c (Sunday 03:00). No PITR replay drill of it yet. The weekly dump-restore drill (`contingency/weekly-fast-pg-raise.sh`) reads the `pg-website` dump since 2026-12-24 |

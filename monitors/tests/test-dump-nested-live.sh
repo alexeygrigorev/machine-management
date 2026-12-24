@@ -114,3 +114,19 @@ head -c 2048 /dev/zero > "$TMP/flat2/manual-1/aisl-pg-x-20261224T0230.dump.gz"
 if run b2 DUMP_DIR="$TMP/flat2" EXPECT_DBS=aisl; then cat "$TMP/log"; echo 'FAIL flat lookup descended into a subdirectory'; exit 1; fi
 grep -q 'FAIL check=dump-aisl: no local .dump.gz' "$TMP/log"
 echo 'PASS flat layout still ignores subdirectories'
+
+# 8. contabo-c WAL marker (written by backups/dtc-website-backup.sh): fresh is
+# green; a 40-min-old marker with an unverifiable archiver fails closed and pages.
+date -u '+%Y-%m-%dT%H:%M:%SZ' > "$TMP/wal/last-success-pg-website"
+: > "$TMP/mail"
+live w WAL_STACKS=pg-website PG_WEBSITE_CONTAINER=pg-website PGUSER_WEBSITE=pgadmin \
+  || { cat "$TMP/log"; echo 'FAIL fresh pg-website WAL marker did not pass'; exit 1; }
+grep -q 'OK check=wal-pg-website: last=' "$TMP/log"
+test ! -s "$TMP/mail"
+date -u -d '40 minutes ago' '+%Y-%m-%dT%H:%M:%SZ' > "$TMP/wal/last-success-pg-website"
+if live w WAL_STACKS=pg-website PG_WEBSITE_CONTAINER=pg-website PGUSER_WEBSITE=pgadmin WAL_IDLE_VERIFY=1; then
+  cat "$TMP/log"; echo 'FAIL stale pg-website WAL marker passed'; exit 1
+fi
+grep -Eq 'FAIL check=wal-pg-website: age=[0-9]+s > 1200s' "$TMP/log"
+grep -q 'RELAY_ARGS: send --from alerts --to test@invalid --subject .* FAIL (wal-pg-website)' "$TMP/mail"
+echo 'PASS pg-website WAL marker: fresh is green, stale + unverifiable archiver pages'
