@@ -8,6 +8,8 @@
 # - contabo-obs dump dir missing -> WARN only; contabo-obs unreachable -> ERROR + alert
 # - Monthly umami archive copies the mirrored dump into coolify/postgres-archive/,
 #   is idempotent, and the real prune-storagebox.sh never expires it
+# - Live website DB tree (contabo-c pg-website) is mirrored nested; a pull
+#   without a website dump younger than 36h fails the run and alerts
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -97,6 +99,19 @@ elif [[ "$*" == *"contabo-ci-2:/var/backups/coolify-cp/"* ]]; then
   if [[ "${NO_CP_DUMP:-0}" != "1" ]]; then
     head -c 4096 /dev/zero > "${dest%/}/coolify-db-contabo-ci-2-20261224T0330+0100.dump.gz"
   fi
+elif [[ "$*" == *"contabo-c:/var/backups/website-primary/coolify/postgres/pg-website/"* ]]; then
+  # Live website DB tree (already nested). WEBSITE_DUMP=none|stale|fail|fresh.
+  [[ "$*" == *"--exclude=.*"* ]] || exit 23
+  case "${WEBSITE_DUMP:-fresh}" in
+    fail) echo "rsync: simulated contabo-c failure" >&2; exit 12 ;;
+    none) : ;;
+    *)
+      mkdir -p "${dest%/}/website/2026/12/24"
+      wf="${dest%/}/website/2026/12/24/website-pg-website-20261224T023001+0100.dump.gz"
+      head -c 4096 /dev/zero > "$wf"
+      [[ "${WEBSITE_DUMP:-fresh}" == "stale" ]] && touch -d '40 hours ago' "$wf"
+      ;;
+  esac
 elif [[ "$*" == *"contabo-obs:/data/umami/"* ]]; then
   printf 'umami-dump-bytes' > "${dest%/}/20261220T012301Z.dump"
   printf 'deadbeef\n' > "${dest%/}/20261220T012301Z.verified"
@@ -254,6 +269,46 @@ elif grep -q "no coolify-db dump younger than 36h from contabo-ci-2" "$TMP/t11.o
   pass "T11 missing control-plane dump fails the run and alerts"
 else
   fail "T11 assertions failed"; cat "$TMP/t11.out"; cat "$MAILBOX"
+fi
+
+# T12: live website DB (pg-website on contabo-c) is mirrored nested, in place
+WEB_OUT="$TMP/sb/s3/coolify/postgres/pg-website/website/2026/12/24/website-pg-website-20261224T023001+0100.dump.gz"
+: > "$MAILBOX"
+if bash "$SYNC" >"$TMP/t12.out" 2>&1 \
+  && grep -q "rsync ok pg-website (contabo-c: 1 dumps on Storagebox)" "$TMP/t12.out" \
+  && grep -q "pg-website newest dump: coolify/postgres/pg-website/website/2026/12/24/website-pg-website-20261224T023001+0100.dump.gz (4096 bytes)" "$TMP/t12.out" \
+  && [[ -f "$WEB_OUT" && ! -s "$MAILBOX" ]]; then
+  pass "T12 contabo-c pg-website dump mirrored"
+else
+  fail "T12 pg-website dump not mirrored"; cat "$TMP/t12.out"; cat "$MAILBOX"
+fi
+
+# T13: the pull succeeds but the newest website dump is 40h old -> failure + 1 alert
+# (the retired contabo-a source stayed "green" this way for 8 days).
+for mode in stale none; do
+  rm -rf "$TMP/sb/s3/coolify/postgres/pg-website"
+  : > "$MAILBOX"; rm -f "$TMP/sb/s3/.last-sync"
+  if WEBSITE_DUMP="$mode" bash "$SYNC" >"$TMP/t13.out" 2>&1; then
+    fail "T13 expected failure with website dump=$mode"; cat "$TMP/t13.out"
+  elif grep -q "ERROR: no website dump younger than 36h from contabo-c (pg-website)" "$TMP/t13.out" \
+    && [[ ! -e "$TMP/sb/s3/.last-sync" ]] \
+    && [[ "$(grep -c -- "---MAIL-END---" "$MAILBOX" || true)" -eq 1 ]]; then
+    pass "T13 website dump=$mode fails the run, keeps the marker stale and alerts"
+  else
+    fail "T13 assertions failed (dump=$mode)"; cat "$TMP/t13.out"; cat "$MAILBOX"
+  fi
+done
+
+# T14: contabo-c unreachable -> failure + 1 alert
+rm -rf "$TMP/sb/s3/coolify/postgres/pg-website"
+: > "$MAILBOX"
+if WEBSITE_DUMP=fail bash "$SYNC" >"$TMP/t14.out" 2>&1; then
+  fail "T14 expected failure when the contabo-c rsync fails"; cat "$TMP/t14.out"
+elif grep -q "ERROR: rsync failed for pg-website (contabo-c, rc=12)" "$TMP/t14.out" \
+  && [[ "$(grep -c -- "---MAIL-END---" "$MAILBOX" || true)" -eq 1 ]]; then
+  pass "T14 failed contabo-c rsync fails the run and alerts"
+else
+  fail "T14 assertions failed"; cat "$TMP/t14.out"; cat "$MAILBOX"
 fi
 
 echo "=== $PASS passed, $FAILN failed ==="

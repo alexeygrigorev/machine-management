@@ -20,13 +20,18 @@
 #   contabo-b:/var/backups/coolify-wal-outbox/coolify/postgres/
 #     (nested; fed per-minute by coolify-wal-shipper.sh's outbox copy)
 #     -> coolify/postgres/            (direct rsync)
+#   contabo-c:/var/backups/website-primary/coolify/postgres/pg-website/
+#     (nested; LIVE website DB: daily dump, weekly basebackup, per-minute WAL,
+#     written by /usr/local/sbin/dtc-website-backup on contabo-c)
+#     -> coolify/postgres/pg-website/ (direct rsync, dump age-checked)
 #   contabo-ci-2:/var/backups/coolify-cp/  (control plane: coolify-db dump)
 #   contabo-{a,b}:/var/backups/coolify-cp/ (retired nodes: host bundles)
 #     -> coolify/control-plane/<host-id>/<YYYY>/<MM>/<DD>/<file>
 #
 # Steps (each logged; exit 0 only if ALL succeed):
 #   1) dumps from contabo-b (pg-shared/pg-relay) + contabo-obs (pg-umami),
-#      basebackup + WAL outbox from contabo-b (WAL age-checked)
+#      basebackup + WAL outbox from contabo-b (WAL age-checked), and the
+#      pg-website tree from contabo-c (fails without a website dump <36h old)
 #   2) control-plane dumps/bundles from contabo-ci-2, contabo-a and contabo-b
 #   3) prune the 3-day WAL outbox on contabo-b (S3 leg retains 30d)
 #   4) edge/acme-backup.sh  (fetch + GPG-encrypt Traefik acme.json, both hosts)
@@ -51,6 +56,11 @@ DUMP_UMAMI_HOST="${DUMP_UMAMI_HOST:-contabo-obs}"   # pg-umami origin (umami-arc
 DUMP_UMAMI_DIR="${DUMP_UMAMI_DIR:-/data/umami}"
 DUMP_UMAMI_RSYNC_PATH="${DUMP_UMAMI_RSYNC_PATH:-sudo -n rsync}"
 DUMP_B_HOST="${DUMP_B_HOST:-contabo-b}"   # primary pg_dump origin (pg-shared + pg-relay)
+# Live DTC website DB: primary pg-website on contabo-c (moved off contabo-b
+# pg-shared 2026-12-14, off contabo-a 2026-12-16). Already in S3-key layout.
+DUMP_WEBSITE_HOST="${DUMP_WEBSITE_HOST:-contabo-c}"
+DUMP_WEBSITE_DIR="${DUMP_WEBSITE_DIR:-/var/backups/website-primary/coolify/postgres/pg-website}"
+WEBSITE_DUMP_MAX_AGE_MIN="${WEBSITE_DUMP_MAX_AGE_MIN:-2160}"   # 36h, same bound as the healthcheck
 CP_HOST_ID="${CP_HOST_ID:-contabo-ci-2}"
 CP_A_HOST_ID="${CP_A_HOST_ID:-contabo-a-163}"
 CP_B_HOST_ID="${CP_B_HOST_ID:-contabo-b-141}"
@@ -269,6 +279,35 @@ if [[ -z "$newest_wal" ]]; then
   log "WARN: no WAL segments mirrored yet (outbox empty?)"
 elif (( $(printf '%.0f' "$newest_wal") < $(date -d '36 hours ago' +%s) )); then
   log "WARN: newest mirrored WAL segment is older than 36h — check the shipper outbox on contabo-b"
+fi
+
+# 1d) LIVE website DB (pg-website on contabo-c): dumps + basebackups + WAL,
+# already nested as coolify/postgres/pg-website/<website|base|wal>/Y/M/D/.
+# The origin keeps 3 days locally, so a mirror outage of up to 2 days catches
+# up by itself. Dot-dirs (.stage.* = a dump still being written) are skipped.
+# rc 24 (a file expired on the origin mid-transfer) is a warning only.
+WEBSITE_DEST="$STORAGEBOX_ROOT/s3/coolify/postgres/pg-website"
+mkdir -p "$WEBSITE_DEST"
+log "rsync start ${DUMP_WEBSITE_HOST}:${DUMP_WEBSITE_DIR%/}/ -> ${WEBSITE_DEST}"
+web_rc=0
+rsync -rt --timeout=900 --chmod=D700,F600 --exclude='.*' \
+    "${DUMP_WEBSITE_HOST}:${DUMP_WEBSITE_DIR%/}/" "$WEBSITE_DEST/" || web_rc=$?
+if [[ "$web_rc" -eq 0 ]]; then
+  log "rsync ok pg-website (${DUMP_WEBSITE_HOST}: $(find "$WEBSITE_DEST/" -type f -name '*.dump.gz' | wc -l) dumps on Storagebox)"
+elif [[ "$web_rc" -eq 24 ]]; then
+  warn "rsync partial for pg-website (${DUMP_WEBSITE_HOST}, rc=24: files vanished on the origin)"
+else
+  err "rsync failed for pg-website (${DUMP_WEBSITE_HOST}, rc=${web_rc})"
+fi
+# A successful pull is not enough: a stopped dump job (or a moved primary, as
+# with the old contabo-a mirror that stayed green on an empty source from
+# 2026-12-16 to 2026-12-24) leaves old files behind. Require a fresh dump.
+newest_web_dump="$(find "$WEBSITE_DEST/website/" -type f -name 'website-pg-website-*.dump.gz' \
+  -size +1k -mmin "-${WEBSITE_DUMP_MAX_AGE_MIN}" 2>/dev/null | sort | tail -1 || true)"
+if [[ -n "$newest_web_dump" ]]; then
+  log "pg-website newest dump: ${newest_web_dump#"$STORAGEBOX_ROOT"/s3/} ($(stat -c%s "$newest_web_dump") bytes)"
+else
+  err "no website dump younger than $((WEBSITE_DUMP_MAX_AGE_MIN / 60))h from ${DUMP_WEBSITE_HOST} (pg-website)"
 fi
 
 # 2) control-plane files (flat on each host) -> staging -> nested tree

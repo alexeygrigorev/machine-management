@@ -86,7 +86,18 @@ LOG_FILE="${LOG_FILE:-/var/log/coolify-healthcheck.log}"
 
 # --- backup freshness / disk (t1146u–t1153u; Contabo .dump.gz path, not parquet) ---
 DUMP_DIR="${DUMP_DIR:-/var/backups/coolify-postgres}"
-EXPECT_DBS="${EXPECT_DBS:-aisl website relay}"
+# website is NOT in the contabo-b default: its live primary is pg-website on
+# contabo-c since 2026-12-16. The copy left in pg-shared on contabo-b has no
+# clients, and its nightly dump kept dump-website green for 8 days while the
+# live dump had no freshness check at all. contabo-c checks the live dump:
+#   SKIP_BACKUP_CHECKS=0 EXPECT_DBS=website DUMP_NESTED=1 WAL_STACKS=
+#   DUMP_DIR=/var/backups/website-primary/coolify/postgres/pg-website/website
+EXPECT_DBS="${EXPECT_DBS:-aisl relay}"
+# DUMP_NESTED=1: dumps live in date subdirectories (<DUMP_DIR>/YYYY/MM/DD/, the
+# layout dtc-website-backup writes on contabo-c). Entries whose name starts
+# with a dot (staging of a dump still being written) are never counted.
+# 0 (default): flat <DUMP_DIR>/<db>-*.dump.gz as written by coolify-pg-dump.sh.
+DUMP_NESTED="${DUMP_NESTED:-0}"
 # Databases that were dropped on purpose and must no longer be expected, even
 # when an older env file still lists them in EXPECT_DBS. A retired DB is never
 # evaluated; its old dump-<db> FAIL closes through the normal mark_ok path
@@ -98,7 +109,9 @@ RETIRED_DUMP_DBS="${RETIRED_DUMP_DBS-cmp}"   # explicit empty = none retired
 # Nightly dump at 02:30 Berlin → stale if newest artifact older than ~36h
 DUMP_STALE_SECONDS="${DUMP_STALE_SECONDS:-129600}"
 WAL_STATE_DIR="${WAL_SHIPPER_STATE_DIR:-/var/lib/coolify-wal-shipper}"
-WAL_STACKS="${WAL_STACKS:-pg-shared}"
+# Explicit empty (WAL_STACKS=) = no shipper marker on this host (contabo-c:
+# pg-website WAL is shipped by dtc-website-backup, which writes none).
+WAL_STACKS="${WAL_STACKS-pg-shared}"
 # archive_timeout=300 + shipper */1min → alert if last success > 20 min
 WAL_STALE_SECONDS="${WAL_STALE_SECONDS:-1200}"
 # Idle-tolerant verification (a3348a3e/t1862u, 2026-10-28T02:55Z false page):
@@ -979,7 +992,11 @@ check_dump_freshness() {
   for db in $EXPECT_DBS; do
     dump_db_retired "$db" && continue
     name="dump-${db}"
-    f="$(ls -1t "$DUMP_DIR"/${db}-*.dump.gz 2>/dev/null | head -1 || true)"
+    if [[ "${DUMP_NESTED:-0}" == "1" ]]; then
+      f="$(find "$DUMP_DIR" -mindepth 1 -name '.*' -prune -o -type f -name "${db}-*.dump.gz" -printf '%T@ %p\n' 2>/dev/null | sort -rn | head -1 | cut -d' ' -f2- || true)"
+    else
+      f="$(ls -1t "$DUMP_DIR"/${db}-*.dump.gz 2>/dev/null | head -1 || true)"
+    fi
     if [[ -z "$f" || ! -f "$f" ]]; then
       log "FAIL check=${name}: no local .dump.gz under ${DUMP_DIR}"
       send_alert "$name" "FAIL" "No nightly pg_dump artifact for db=${db} under ${DUMP_DIR} on $(hostname). Contabo path is .dump.gz→S3 (not parquet)."
