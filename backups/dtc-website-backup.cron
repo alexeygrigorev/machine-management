@@ -1,3 +1,6 @@
+# Backup job of the live DTC website database (pg-website) on contabo-c.
+# Install with: ./backups/install-dtc-website-backup.sh contabo-c
+# -> /etc/cron.d/dtc-website-backup. Script: backups/dtc-website-backup.sh.
 TZ=Europe/Berlin
 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 30 2 * * * root /usr/local/sbin/dtc-website-backup website >> /var/log/dtc-website-backup.log 2>&1

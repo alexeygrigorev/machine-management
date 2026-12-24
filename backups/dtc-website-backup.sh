@@ -1,4 +1,26 @@
 #!/bin/bash
+# Backup job of the LIVE DTC website database: primary `pg-website` on
+# contabo-c (161.97.85.10). Installed as /usr/local/sbin/dtc-website-backup
+# (root, 0700) with backups/dtc-website-backup.cron by
+# backups/install-dtc-website-backup.sh.
+#
+#   dtc-website-backup website   daily 02:30   pg_dump -Fc | gzip
+#   dtc-website-backup base      Sunday 03:00  pg_basebackup -Ft -z -X stream
+#   dtc-website-backup wal       every minute  ships /srv/pg-website/wal_spool
+#
+# Every artifact is uploaded to S3, read back by size, then kept 3 days under
+# /var/backups/website-primary/coolify/postgres/pg-website/<mode>/Y/M/D/ for
+# the Hetzner Storagebox mirror (backups/storagebox-sync.sh step 1d).
+# Refuses to run when pg-website is not the primary (in recovery).
+#
+# Freshness alerts (monitors/coolify-healthcheck.sh on contabo-c):
+#   dump-website    newest file under .../pg-website/website (DUMP_NESTED=1)
+#   wal-pg-website  $WAL_STATE_DIR/last-success-pg-website, written here after
+#                   each verified WAL upload (same marker contract as
+#                   coolify-wal-shipper.sh: one UTC timestamp, atomic rename)
+#
+# Credentials: S3 keys come from /etc/coolify-pg-dump.env on the node (root
+# 600). Nothing secret is in this file.
 set -euo pipefail
 umask 077
 set -a
@@ -7,6 +29,7 @@ set +a
 test "$S3_BUCKET" = dtc-coolify-backups-387546586013
 test "$S3_PREFIX" = coolify/postgres
 root=/var/backups/website-primary
+WAL_STATE_DIR="${WAL_SHIPPER_STATE_DIR:-/var/lib/coolify-wal-shipper}"
 install -d -m 0750 -g alexey "$root"
 exec 9>"/run/lock/website-pg-$1.lock"
 flock -n 9 || exit 1
@@ -35,6 +58,17 @@ publish_backup() {
   mv "$src" "$dest/$file"
   echo "$(date -Is) verified $url $size"
 }
+publish_wal_marker() {
+  # Called only after a segment was uploaded, read back and removed from the
+  # spool. A failure here aborts the run (set -e): the marker then ages and
+  # wal-pg-website pages, while the remaining segments wait in the spool.
+  local tmp
+  install -d -m 0755 "$WAL_STATE_DIR"
+  tmp=$(mktemp "$WAL_STATE_DIR/.last-success-pg-website.XXXXXX")
+  date -u '+%Y-%m-%dT%H:%M:%SZ' > "$tmp"
+  chmod 0644 "$tmp"
+  mv -f "$tmp" "$WAL_STATE_DIR/last-success-pg-website"
+}
 case "$1" in
 website)
   f="$work/website-pg-website-$stamp.dump.gz"
@@ -62,6 +96,7 @@ wal)
     gzip -1 -n -c "$segment" > "$work/$name.gz"
     publish_backup "$work/$name.gz"
     unlink "$segment"
+    publish_wal_marker
   done
   ;;
 *) exit 4;;

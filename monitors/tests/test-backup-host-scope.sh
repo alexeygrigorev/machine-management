@@ -15,6 +15,20 @@ echo "RELAY_ARGS: $*" >> "$TEST_MAIL"
 cat >> "$TEST_MAIL"
 [[ "${TEST_MAIL_FAIL:-0}" == 0 ]]
 STUB
+# The healthcheck falls back to direct SES (msmtp, else sendmail) when Relay
+# delivery fails. Without these stubs the "mail failure" case used the host's
+# real msmtp: on a box with a working `alerts` account (the Hetzner operator
+# box) the fallback delivered, the run passed, and the test both failed and
+# handed a real message for test@invalid to SES. Stub both, same failure switch.
+for mta in msmtp sendmail; do
+  cat > "$TMP/bin/$mta" <<'STUB'
+#!/usr/bin/env bash
+echo "FALLBACK_MTA_ARGS: $(basename "$0") $*" >> "$TEST_MAIL"
+cat >> "$TEST_MAIL"
+[[ "${TEST_MAIL_FAIL:-0}" == 0 ]]
+STUB
+  chmod +x "$TMP/bin/$mta"
+done
 chmod +x "$TMP/bin/hostname" "$TMP/bin/datamailer"
 export DATAMAILER_BIN="$TMP/bin/datamailer"
 export RELAY_MONITOR_CONFIG="$TMP/relay.toml"
@@ -51,7 +65,12 @@ echo 'PASS explicit missing-path drill alerts through captured MTA'
 : > "$TMP/mail"
 if TEST_MAIL_FAIL=1 run RMTHZ drill unset; then echo 'FAIL mail failure passed'; exit 1; fi
 grep -q '^STATUS=FAIL$' "$TMP/drill/dump-missing.state"
+# Both transports were tried and both failed: Relay first, then the SES fallback.
+grep -q 'RELAY_ARGS: send .* RECOVERED (dump-missing)' "$TMP/mail"
+grep -q '^FALLBACK_MTA_ARGS: msmtp ' "$TMP/mail"
+: > "$TMP/mail"
 run RMTHZ drill unset
+! grep -q '^FALLBACK_MTA_ARGS' "$TMP/mail"
 grep -q 'RELAY_ARGS: send --from alerts --to test@invalid --subject .* RECOVERED (dump-missing)' "$TMP/mail"
 grep -q 'Local backup check retired on RMTHZ' "$TMP/mail"
 grep -q '^STATUS=OK$' "$TMP/drill/dump-missing.state"
