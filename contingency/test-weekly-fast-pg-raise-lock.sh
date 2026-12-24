@@ -70,7 +70,12 @@ stage_dump() { # $1 = stack, $2 = db, $3 = optional stamp
 }
 stage_dump pg-shared cmp "20261214T0230+0100"
 stage_dump pg-shared aisl
+# website: the live DB is pg-website on contabo-c (HHMMSS stamp, date subdirs).
+# A fresh dump of the copy left in pg-shared must NOT satisfy the drill.
 stage_dump pg-shared website; stage_dump pg-shared biz_metrics
+mkdir -p "$MIRROR/pg-website/website/2026/12/24"
+WEBSITE_FIX="website-pg-website-$(TZ=Europe/Berlin date '+%Y%m%dT%H%M%S%z').dump.gz"
+printf 'fake-dump pg-website website\n' | gzip -c >"$MIRROR/pg-website/website/2026/12/24/$WEBSITE_FIX"
 stage_dump pg-relay relay; stage_dump pg-relay relay_dev
 stage_dump pg-umami umami
 
@@ -172,6 +177,7 @@ done
 grep -q "DB cmp:" "$T/run1.log" && bad "drill unexpectedly checked dropped cmp DB" || ok "dropped cmp DB is ignored despite stale mirror artifact"
 [[ -f "$FAKEHOME/tmp/pg-fast-raise-weekly/drill-report.txt" ]] && ok "drill report written" || bad "drill report missing"
 compgen -G "$FAKEHOME/tmp/pg-fast-raise-weekly/dumps/*.dump" >/dev/null && bad "staged .dump files leaked after TEARDOWN=1" || ok "staged .dump files cleaned up on teardown"
+grep -q "DB website: backup age=0h file=${WEBSITE_FIX} " "$T/run1.log" && ok "website is restored from the pg-website dump (HHMMSS stamp parsed)" || bad "website not taken from pg-website: $(grep 'DB website' "$T/run1.log" | head -2)"
 grep -q 'live=unavailable' "$T/run1.log" && ok "unavailable live counts degrade to warnings, not failure" || bad "expected unavailable-live-count warnings"
 
 # --- test 1b: DROP_AFTER_CENSUS=1 pre-drop census handoff ---

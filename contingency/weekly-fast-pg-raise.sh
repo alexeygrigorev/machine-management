@@ -68,6 +68,12 @@ ALERT_TO="${ALERT_TO:-dev@dtcdev.click}"
 STATE_DIR="${STATE_DIR:-$HOME/.local/state/dr-fast-pg-raise}"
 CONTABO_B="${CONTABO_B:-alexey@169.58.124.141}"
 CONTABO_OBS="${CONTABO_OBS:-alexey@62.171.137.73}"
+# Live DTC website DB: primary pg-website on contabo-c since 2026-12-16. Until
+# 2026-12-24 this drill restored and compared the copy left in pg-shared on
+# contabo-b, so it passed on data nobody writes to.
+CONTABO_C="${CONTABO_C:-alexey@161.97.85.10}"
+PG_WEBSITE_C="${PG_WEBSITE_C:-pg-website}"
+PGUSER_WEBSITE="${PGUSER_WEBSITE:-pgadmin}"
 UMAMI_HOST="${UMAMI_HOST:-$CONTABO_OBS}"
 SSH_ID="${SSH_ID:-$HOME/.ssh/id_contabo}"
 PGUSER_SHARED="${PGUSER_SHARED:-pgadmin}"
@@ -89,7 +95,8 @@ fi
 
 stack_of() {
   case "$1" in
-    cmp|aisl|website|biz_metrics) echo "pg-shared" ;;
+    cmp|aisl|biz_metrics) echo "pg-shared" ;;
+    website) echo "pg-website" ;;
     relay|relay_dev) echo "pg-relay" ;;
     umami) echo "pg-umami" ;;
     *) echo "unknown" ;;
@@ -98,6 +105,7 @@ stack_of() {
 host_of() {
   case "$1" in
     umami) echo "$UMAMI_HOST" ;;
+    website) echo "$CONTABO_C" ;;
     *) echo "$CONTABO_B" ;;
   esac
 }
@@ -199,8 +207,9 @@ for db in $DBS; do
     continue
   }
   base="$(basename "$latest")"
-  if [[ "$base" =~ -([0-9]{4})([0-9]{2})([0-9]{2})T([0-9]{2})([0-9]{2})([+-][0-9]{4})\.dump\.gz$ ]]; then
-    dump_epoch="$(date -d "${BASH_REMATCH[1]}-${BASH_REMATCH[2]}-${BASH_REMATCH[3]} ${BASH_REMATCH[4]}:${BASH_REMATCH[5]} ${BASH_REMATCH[6]}" +%s)"
+  # STAMP is HHMM (coolify-pg-dump.sh) or HHMMSS (dtc-website-backup on contabo-c).
+  if [[ "$base" =~ -([0-9]{4})([0-9]{2})([0-9]{2})T([0-9]{2})([0-9]{2})([0-9]{2})?([+-][0-9]{4})\.dump\.gz$ ]]; then
+    dump_epoch="$(date -d "${BASH_REMATCH[1]}-${BASH_REMATCH[2]}-${BASH_REMATCH[3]} ${BASH_REMATCH[4]}:${BASH_REMATCH[5]} ${BASH_REMATCH[7]}" +%s)"
   else
     dump_epoch="$(stat -c %Y "$latest")"
   fi
@@ -240,7 +249,7 @@ fi
 
 # ---- live read-only counts (before the raise; prod untouched) ----
 PG_SHARED_C=""; PG_RELAY_C=""; UMAMI_C="$UMAMI_CONTAINER"
-if [[ " $DBS " == *" cmp "* || " $DBS " == *" aisl "* || " $DBS " == *" website "* || " $DBS " == *" biz_metrics "* ]]; then
+if [[ " $DBS " == *" cmp "* || " $DBS " == *" aisl "* || " $DBS " == *" biz_metrics "* ]]; then
   mapfile -t _pgb < <(ssh_host "$CONTABO_B" 'sudo -n docker ps --filter label=coolify.resourceName=pg-shared --format "{{.Names}}"' || true)
   PG_SHARED_C="${_pgb[0]:-}"
 fi
@@ -265,6 +274,7 @@ live_count() { # $1=db $2=table -> prints count or empty
   dest="$(host_of "$db")"
   case "$(stack_of "$db")" in
     pg-shared) container="$PG_SHARED_C"; pguser="$PGUSER_SHARED" ;;
+    pg-website) container="$PG_WEBSITE_C"; pguser="$PGUSER_WEBSITE" ;;
     pg-relay) container="$PG_RELAY_C"; pguser="$PGUSER_RELAY" ;;
     pg-umami) container="$UMAMI_C"; pguser="$PGUSER_UMAMI" ;;
   esac
