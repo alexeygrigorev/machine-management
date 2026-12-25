@@ -1,0 +1,11 @@
+[Unit]
+Description=Release the DTC website to production every 30 minutes
+
+[Timer]
+# Minutes 07 and 37, the same as the workflow's backup GitHub cron.
+OnCalendar=*-*-* *:07,37:00
+AccuracySec=30s
+Persistent=false
+
+[Install]
+WantedBy=timers.target

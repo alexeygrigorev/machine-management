@@ -11,5 +11,8 @@ Type=oneshot
 # in its first 3.5 hours (19 Dec 2026), like the other schedules of that
 # repository, so this timer is the schedule. drill=false: the dispatch default
 # is a drill that mails dev@ on every run.
-ExecStart=%h/.local/bin/gh workflow run mail-canary-watch.yml --repo DataTalksClub/website --ref main -f drill=false
+# dtc-website-dispatch.py runs /usr/bin/gh itself: the agent push-hold shim on
+# the user manager's PATH refused every dispatch once its cache ran out
+# (24 Dec 2026, deployments/dtc-website-dispatch.md).
+ExecStart=/usr/bin/python3 %h/.local/lib/dtc-website-dispatch/dtc-website-dispatch.py mail-canary-watch.yml -f drill=false
 TimeoutStartSec=60

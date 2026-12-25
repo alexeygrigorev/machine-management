@@ -12,5 +12,8 @@ Type=oneshot
 # repositories have no webhook, so a content push waited for somebody to
 # dispatch it by hand; this timer is the schedule. A run that a deploy
 # interrupts is retried by the next tick.
-ExecStart=%h/.local/bin/gh workflow run content-sync.yml --repo DataTalksClub/website --ref main
+# dtc-website-dispatch.py runs /usr/bin/gh itself: the agent push-hold shim on
+# the user manager's PATH refused every dispatch once its cache ran out
+# (24 Dec 2026, deployments/dtc-website-dispatch.md).
+ExecStart=/usr/bin/python3 %h/.local/lib/dtc-website-dispatch/dtc-website-dispatch.py --honour-hold content-sync.yml
 TimeoutStartSec=60

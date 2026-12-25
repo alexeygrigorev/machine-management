@@ -1,0 +1,6 @@
+[Unit]
+Description=Report a failed DTC website promotion dispatch
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -c "printf 'To: dev@dtcdev.click\\nFrom: DTC Alerts <alerts@dtcdev.click>\\nSubject: [infra] DTC website promotion dispatch failed\\n\\nThe 30-minute DTC website promotion could not be dispatched; production keeps its current release. Inspect journalctl --user -u dtc-website-promote.service on the operator host, or release at once: gh workflow run deploy-coolify-prod.yml --repo DataTalksClub/website --ref main\\n' | ssh -o BatchMode=yes -o ConnectTimeout=10 contabo-a sudo msmtp -a alerts dev@dtcdev.click"
