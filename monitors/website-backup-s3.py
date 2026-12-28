@@ -24,7 +24,7 @@ def objects(kind):
     result = subprocess.run(
         ["bash", "-ec",
          'set -a; source /etc/coolify-pg-dump.env; set +a; '
-         'export AWS_PAGER="" AWS_MAX_ATTEMPTS=2; '
+         'export PATH="/usr/local/bin:$PATH" AWS_PAGER="" AWS_MAX_ATTEMPTS=2; '
          'exec aws s3api list-objects-v2 --bucket "$1" --prefix "$2" --output json',
          "website-backup-s3", BUCKET, prefix],
         capture_output=True, text=True, timeout=20, check=True,
