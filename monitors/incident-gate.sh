@@ -107,7 +107,7 @@ incident_reason_sig() {
   local IFS=-; echo "other-${*:1:4}"
 }
 
-# incident_fail <svc> <check> [failure text]
+# incident_fail <svc> <check> [failure text] [once]
 #   -> echoes "send" | "hold" | "escalate <note>"
 #   send:     first FAIL of a new incident (the one FAIL mail).
 #   escalate: incident already open, but a new failure reason appeared or it
@@ -119,7 +119,9 @@ incident_fail() {
   _incident_load "$svc"
   _incident_has "$svc" "$chk" || I_FAILING="${I_FAILING:+$I_FAILING }$chk"
   I_GREEN_SINCE=0
-  if [[ "$I_OPEN" == 1 ]]; then
+  if [[ "$I_OPEN" == 1 && "${4:-}" == once ]]; then
+    : # Keep the incident open without escalation mail.
+  elif [[ "$I_OPEN" == 1 ]]; then
     local new_reason=0 age=$(( NOW - I_OPEN_SINCE )) rate_ok=0
     [[ " $I_REASONS " == *" $sig "* ]] || new_reason=1
     if [[ "$I_ESCALATED_AT" -eq 0 || $(( NOW - I_ESCALATED_AT )) -ge "$INCIDENT_ESCALATE_EVERY_SEC" ]]; then rate_ok=1; fi

@@ -96,14 +96,15 @@ DUMP_DIR="${DUMP_DIR:-/var/backups/coolify-postgres}"
 # contabo-c since 2026-12-16. The copy left in pg-shared on contabo-b has no
 # clients, and its nightly dump kept dump-website green for 8 days while the
 # live dump had no freshness check at all. contabo-c checks the live dump:
-#   SKIP_BACKUP_CHECKS=0 EXPECT_DBS=website DUMP_NESTED=1 WAL_STACKS=pg-website
-#   DUMP_DIR=/var/backups/website-primary/coolify/postgres/pg-website/website
+#   SKIP_BACKUP_CHECKS=0 EXPECT_DBS=website WEBSITE_BACKUP_S3=1 WAL_STACKS=pg-website
 EXPECT_DBS="${EXPECT_DBS:-aisl relay}"
 # DUMP_NESTED=1: dumps live in date subdirectories (<DUMP_DIR>/YYYY/MM/DD/, the
 # layout dtc-website-backup writes on contabo-c). Entries whose name starts
 # with a dot (staging of a dump still being written) are never counted.
 # 0 (default): flat <DUMP_DIR>/<db>-*.dump.gz as written by coolify-pg-dump.sh.
 DUMP_NESTED="${DUMP_NESTED:-0}"
+WEBSITE_BACKUP_S3="${WEBSITE_BACKUP_S3:-0}"
+WEBSITE_BACKUP_PROBE="${WEBSITE_BACKUP_PROBE:-/usr/local/sbin/website-backup-s3}"
 # Databases that were dropped on purpose and must no longer be expected, even
 # when an older env file still lists them in EXPECT_DBS. A retired DB is never
 # evaluated; its old dump-<db> FAIL closes through the normal mark_ok path
@@ -267,6 +268,10 @@ enqueue_digest() {
   fi
 }
 
+is_website_backup_alert() {
+  [[ "$WEBSITE_BACKUP_S3" == 1 && ( "$1" == dump-website || "$1" == svc-dump-website ) ]]
+}
+
 direct_ses_send() {
   # $1=recipient CSV $2=subject $3=body. Never logs message contents.
   local to_csv="${1// /,}" subject="$2" body="$3"
@@ -333,15 +338,24 @@ retry_pending_alert() {
   IFS= read -r recipients < "$pending" || return 1
   subject="$(sed -n '2p' "$pending")"
   body="$(tail -n +3 "$pending")"
-  if [[ "$late" == 1 ]]; then
+  if [[ "$late" == 1 && "$subject" != *'] RECOVERED '* ]]; then
     subject="${subject} [LATE]"
     body="LATE delivery: the check recovered before transport succeeded.
 
 ${body}"
   fi
+  local ALERT_FROM="$ALERT_FROM"
+  if is_website_backup_alert "$name"; then
+    recipients=dev@dtcdev.click
+    ALERT_FROM=alerts@dtcdev.click
+  fi
   if direct_ses_send "$recipients" "$subject" "$body"; then
     rm -f -- "$pending"
-    printf 'STATUS=FAIL\nLAST_ALERT=%s\nFAIL_SINCE=%s\n' "$NOW" "$NOW" > "${STATE_DIR}/${name}.state"
+    if [[ "$subject" == *'] RECOVERED '* ]]; then
+      printf 'STATUS=OK\nLAST_ALERT=0\nFAIL_SINCE=0\n' > "${STATE_DIR}/${name}.state"
+    else
+      printf 'STATUS=FAIL\nLAST_ALERT=%s\nFAIL_SINCE=%s\n' "$NOW" "$NOW" > "${STATE_DIR}/${name}.state"
+    fi
     log "ALERT check=${name} subject='${subject}' via=ses-${DIRECT_SES_TRANSPORT} to=${recipients}"
     return 0
   fi
@@ -421,6 +435,11 @@ NOW="$(date +%s)"
 send_alert() {
   # $1=check-name $2=subject-suffix $3=body
   local name="$1" subject="$2" body="$3"
+  local website_backup=0 ALERT_FROM="$ALERT_FROM"
+  if is_website_backup_alert "$name"; then
+    website_backup=1
+    ALERT_FROM=alerts@dtcdev.click
+  fi
   SEND_ALERT_DELIVERED=0
   local state_file="${STATE_DIR}/${name}.state"
   retry_pending_alert "$name" 0 || true
@@ -458,7 +477,11 @@ send_alert() {
     fi
     local svc verdict
     svc="$(incident_service "$name")"
-    verdict="$(incident_fail "$svc" "$name" "$body")"
+    if [[ "$website_backup" == 1 ]]; then
+      verdict="$(incident_fail "$svc" "$name" "$body" once)"
+    else
+      verdict="$(incident_fail "$svc" "$name" "$body")"
+    fi
     if [[ "$verdict" == escalate* ]]; then
       local note="${verdict#escalate }"
       log "ESCALATE check=${name}: service incident '${svc}' ${note}"
@@ -467,12 +490,12 @@ send_alert() {
 The incident's FAIL mail went out earlier; this is not a new incident. Escalations are sent when the failure reason changes or the incident is older than $(( INCIDENT_ESCALATE_AFTER_SEC / 60 )) min, at most every $(( INCIDENT_ESCALATE_EVERY_SEC / 60 )) min. One RECOVERED follows after 5 min green.
 ${body}"
     elif [[ "$verdict" != send ]]; then
-      log "HOLD check=${name}: part of service incident '${svc}' reason=$(incident_reason_sig "$body") (one FAIL mail per incident; new reasons escalate)"
+      log "HOLD check=${name}: part of service incident '${svc}' reason=$(incident_reason_sig "$body")"
       local fs="${FAIL_SINCE:-0}"; [[ "$last_status" == "FAIL" && "$fs" -gt 0 ]] || fs="$NOW"
       printf 'STATUS=FAIL\nLAST_ALERT=0\nFAIL_SINCE=%s\n' "$fs" > "$state_file"
       SEND_ALERT_DELIVERED=1
       return 0
-    else
+    elif [[ "$website_backup" == 0 ]]; then
       body="Incident: service '${svc}' (first failing check: ${name}). Sibling checks of this service fail into the same incident without extra mail; a changed failure reason or an incident older than $(( INCIDENT_ESCALATE_AFTER_SEC / 60 )) min sends one ESCALATION (at most hourly); one RECOVERED follows after 5 min green.
 ${body}"
     fi
@@ -499,7 +522,9 @@ ${body}"
   msmtp_resolved="$(command -v msmtp 2>/dev/null || true)"
   local datamailer_resolved
   datamailer_resolved="$(command -v datamailer 2>/dev/null || true)"
-  if [[ "$is_recovery" -eq 1 || "$subject" == WARN* || "$name" == *_dev || "$name" == *-dev || "$name" == *DRILL* || "$name" == *TEST* || "${DRILL_MODE:-0}" == "1" || "${TEST_MODE:-0}" == "1" ]]; then
+  if [[ "$website_backup" == 1 ]]; then
+    effective_to=dev@dtcdev.click
+  elif [[ "$is_recovery" -eq 1 || "$subject" == WARN* || "$name" == *_dev || "$name" == *-dev || "$name" == *DRILL* || "$name" == *TEST* || "${DRILL_MODE:-0}" == "1" || "${TEST_MODE:-0}" == "1" ]]; then
     enqueue_digest "$name" "$subject" "$body"
     effective_to="$(strip_personal_recipients "$ALERT_TO")"
   elif [[ ! -f "$ENV_FILE" && ( "$msmtp_resolved" == "/usr/bin/msmtp" || "$datamailer_resolved" == "/usr/local/bin/datamailer" ) && "${COOLIFY_HEALTHCHECK_ALLOW_UNCONFIGURED_PROD_MAIL:-0}" != "1" ]]; then
@@ -507,7 +532,11 @@ ${body}"
     effective_to="$(strip_personal_recipients "$ALERT_TO")"
   fi
   local to_csv="${effective_to// /,}"
-  if [[ "${name,,}" == *relay* ]]; then
+  if [[ "$website_backup" == 1 ]]; then
+    if direct_ses_send "$to_csv" "$full_subject" "$body"; then
+      sent="ses-${DIRECT_SES_TRANSPORT}"
+    fi
+  elif [[ "${name,,}" == *relay* ]]; then
     # Relay self-checks must stay independent of Relay for outage paging.
     if direct_ses_send "$to_csv" "$full_subject" "$body"; then
       sent="ses-${DIRECT_SES_TRANSPORT}"
@@ -527,7 +556,7 @@ ${body}"
   log "ALERT check=${name} subject='${full_subject}' via=${sent} to=${to_csv}"
   if [[ "$sent" == "no" ]]; then
     log "FAIL check=mail-${name}: delivery failed; retaining state for retry"
-    if [[ "$is_recovery" -eq 0 ]]; then
+    if [[ "$is_recovery" -eq 0 || "$website_backup" == 1 ]]; then
       queue_pending_alert "$name" "$to_csv" "$full_subject" "$body" || \
         log "ERROR: failed to retain undelivered alert for ${name}"
     fi
@@ -553,7 +582,10 @@ mark_ok() {
   # continuous green across every check of that service (incident-gate.sh).
   local name="$1"
   local state_file="${STATE_DIR}/${name}.state"
-  retry_pending_alert "$name" 1 || FAILED=1
+  if ! retry_pending_alert "$name" 1; then
+    FAILED=1
+    is_website_backup_alert "$name" && return 0
+  fi
   local last_status="" fail_since=0
   if [[ -f "$state_file" ]]; then
     # shellcheck disable=SC1090
@@ -986,6 +1018,59 @@ dump_db_retired() {
   [[ " ${RETIRED_DUMP_DBS:-} " == *" $1 "* ]]
 }
 
+check_website_backup_s3() {
+  local name=dump-website streak_file="$STATE_DIR/dump-website.unknown"
+  local payload status streak=0 reason key size mtime age
+  retry_pending_alert "svc-${name}" 0 || FAILED=1
+  if payload="$("$WEBSITE_BACKUP_PROBE" --dump-only)" &&
+      status="$(jq -er '.dump.state' <<< "$payload")"; then
+    case "$status" in
+      confirmed)
+        if ! read -r mtime size key < <(jq -er '
+          .dump | select((.timestamp | type) == "number" and (.bytes | type) == "number"
+                         and .bytes > 0 and (.key | type) == "string")
+          | [(.timestamp | floor), .bytes, .key] | @tsv
+        ' <<< "$payload"); then
+          status=unknown
+        fi
+        ;;
+      missing|unknown) ;;
+      *) status=unknown ;;
+    esac
+  else
+    status=unknown
+  fi
+
+  if [[ "$status" == unknown ]]; then
+    [[ ! -f "$streak_file" ]] || read -r streak < "$streak_file" || streak=0
+    streak=$(( streak < 2 ? streak + 1 : 2 ))
+    printf '%s\n' "$streak" > "$streak_file"
+    reason="$(jq -r '.dump.reason // "probe unavailable"' <<< "$payload" 2>/dev/null || true)"
+    reason="Cannot determine pg-website daily dump state in S3 (${reason:-probe unavailable}, consecutive unknown reads: ${streak})."
+    # An inconclusive read cannot count toward continuous green for an open incident.
+    if [[ "$streak" == 1 ]] && ! ( _incident_load "$name"; [[ "$I_OPEN" == 1 ]] ); then
+      log "WARN check=${name}: ${reason}"
+      return 0
+    fi
+  else
+    printf '0\n' > "$streak_file"
+    if [[ "$status" == missing ]]; then
+      reason="No nonempty pg-website daily dump in s3://dtc-coolify-backups-387546586013/coolify/postgres/pg-website/website/."
+    else
+      age=$(( NOW - mtime ))
+      if [[ "$age" -le 93600 ]]; then
+        log "OK check=${name}: S3 confirmed age=${age}s size=${size}B key=${key}"
+        mark_ok "$name"
+        return 0
+      fi
+      reason="pg-website daily dump is stale in S3: age=${age}s > 93600s (26h), key=${key}."
+    fi
+  fi
+  log "FAIL check=${name}: ${reason}"
+  send_alert "$name" FAIL "$reason"
+  FAILED=1
+}
+
 check_dump_freshness() {
   local db f mtime age name
   local now; now="$(date +%s)"
@@ -999,6 +1084,10 @@ check_dump_freshness() {
   for db in $EXPECT_DBS; do
     dump_db_retired "$db" && continue
     name="dump-${db}"
+    if [[ "$db" == website && "$WEBSITE_BACKUP_S3" == 1 ]]; then
+      check_website_backup_s3
+      continue
+    fi
     if [[ "${DUMP_NESTED:-0}" == "1" ]]; then
       f="$(find "$DUMP_DIR" -mindepth 1 -name '.*' -prune -o -type f -name "${db}-*.dump.gz" -printf '%T@ %p\n' 2>/dev/null | sort -rn | head -1 | cut -d' ' -f2- || true)"
     else

@@ -130,3 +130,51 @@ fi
 grep -Eq 'FAIL check=wal-pg-website: age=[0-9]+s > 1200s' "$TMP/log"
 grep -q 'RELAY_ARGS: send --from alerts --to test@invalid --subject .* FAIL (wal-pg-website)' "$TMP/mail"
 echo 'PASS pg-website WAL marker: fresh is green, stale + unverifiable archiver pages'
+
+# Direct S3 check: confirm the unknown streak, route only to dev@, and keep a
+# stale response in the same incident through the normal escalation deadline.
+cat > "$TMP/bin/website-backup-s3" <<'STUB'
+#!/usr/bin/env bash
+cat "$TEST_WEBSITE_RESPONSE"
+STUB
+cat > "$TMP/bin/msmtp" <<'STUB'
+#!/usr/bin/env bash
+printf 'SMTP_ARGS: %s\n' "$*" >> "$TEST_MAIL"
+cat >> "$TEST_MAIL"
+STUB
+cat > "$TMP/bin/date" <<'STUB'
+#!/usr/bin/env bash
+if [[ "$*" == '+%s' ]]; then
+  cat "$TEST_WEBSITE_CLOCK"
+else
+  exec /bin/date "$@"
+fi
+STUB
+chmod +x "$TMP/bin/website-backup-s3" "$TMP/bin/msmtp" "$TMP/bin/date"
+export TEST_WEBSITE_RESPONSE="$TMP/website-response" TEST_WEBSITE_CLOCK="$TMP/website-clock"
+export WEBSITE_BACKUP_S3=1 WEBSITE_BACKUP_PROBE="$TMP/bin/website-backup-s3"
+export ALERT_FROM=wrong@invalid
+now="$(date +%s)"
+printf '%s\n' "$now" > "$TEST_WEBSITE_CLOCK"
+printf '{"dump":{"state":"unknown","reason":"AccessDenied"}}\n' > "$TEST_WEBSITE_RESPONSE"
+: > "$TMP/mail"
+live s3
+grep -q 'consecutive unknown reads: 1' "$TMP/log"
+test ! -s "$TMP/mail"
+if live s3; then echo 'FAIL second unknown passed'; exit 1; fi
+grep -q 'consecutive unknown reads: 2' "$TMP/log"
+printf '%s\n' "$(( now + 3600 ))" > "$TEST_WEBSITE_CLOCK"
+printf '{"dump":{"state":"confirmed","timestamp":%s,"bytes":4096,"key":"stale"}}\n' "$(( now - 93600 ))" > "$TEST_WEBSITE_RESPONSE"
+if live s3; then echo 'FAIL stale S3 dump passed'; exit 1; fi
+grep -q 'HOLD check=dump-website' "$TMP/log"
+printf '{"dump":{"state":"confirmed","timestamp":%s,"bytes":4096,"key":"fresh"}}\n' "$(( now + 3600 ))" > "$TEST_WEBSITE_RESPONSE"
+live s3
+[[ "$(grep -c '^SMTP_ARGS:' "$TMP/mail")" == 1 ]]
+printf '%s\n' "$(( now + 3900 ))" > "$TEST_WEBSITE_CLOCK"
+live s3
+live s3
+[[ "$(grep -c '^SMTP_ARGS:.*-f alerts@dtcdev.click -- dev@dtcdev.click$' "$TMP/mail")" == 2 ]]
+[[ "$(grep -c '^SMTP_ARGS:' "$TMP/mail")" == 2 ]]
+[[ "$(grep -c '^Subject: .* FAIL (dump-website)' "$TMP/mail")" == 1 ]]
+[[ "$(grep -c '^Subject: .* RECOVERED (svc-dump-website)' "$TMP/mail")" == 1 ]]
+echo 'PASS website S3 alert sends once after two unknown reads and recovers once after continuous green'

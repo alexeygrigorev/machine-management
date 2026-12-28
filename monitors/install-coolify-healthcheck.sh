@@ -30,6 +30,7 @@ echo "== copy healthcheck script to ${HOST} =="
 scp "${HERE}/coolify-healthcheck.sh" "${HOST}:/tmp/coolify-healthcheck.sh"
 scp "${HERE}/relay-alert-lib.sh" "${HOST}:/tmp/relay-alert-lib.sh"
 scp "${HERE}/incident-gate.sh" "${HOST}:/tmp/incident-gate.sh"
+scp "${HERE}/website-backup-s3.py" "${HOST}:/tmp/website-backup-s3.py"
 scp "${HERE}/ops-daily-digest.sh" "${HOST}:/tmp/ops-daily-digest.sh"
 scp "${HERE}/coolify-ops.logrotate" "${HOST}:/tmp/coolify-ops.logrotate"
 "${SSH[@]}" "$HOST" 'sudo bash -s' <<'EOF'
@@ -44,6 +45,8 @@ install -m 0755 /tmp/coolify-healthcheck.sh /usr/local/sbin/coolify-healthcheck.
 install -m 0755 /tmp/ops-daily-digest.sh /usr/local/sbin/ops-daily-digest.sh
 install -m 0644 /tmp/relay-alert-lib.sh /usr/local/sbin/relay-alert-lib.sh
 install -m 0644 /tmp/incident-gate.sh /usr/local/sbin/incident-gate.sh
+install -m 0755 /tmp/website-backup-s3.py /usr/local/sbin/website-backup-s3
+unlink /tmp/website-backup-s3.py
 rm -f /tmp/coolify-healthcheck.sh /tmp/ops-daily-digest.sh /tmp/relay-alert-lib.sh /tmp/incident-gate.sh
 install -m 0644 /tmp/coolify-ops.logrotate /etc/logrotate.d/coolify-ops
 rm -f /tmp/coolify-ops.logrotate
