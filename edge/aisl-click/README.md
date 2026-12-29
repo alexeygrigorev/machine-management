@@ -1,6 +1,6 @@
-# AISL Click canary
+# AISL Click test edge
 
-Production still points to AWS. Only the two test hostnames below were added on 29 December 2026.
+AISL Click stays on AWS under the December cost rule ($0.64 gross). This rehearsal demonstrates origin switching on a test hostname only. Leave the production apex and its AWS resources intact. Only the two test hostnames below were added on 29 December 2026.
 
 | Name | Role |
 | --- | --- |
@@ -29,8 +29,8 @@ At 12:03 UTC the public test edge served Coolify, then CloudFront, then Coolify.
 
 The operator Storagebox copy is under backups/aws-exit/aisl-click/ followed by the 64-character manifest digest in compose.yml. The archive SHA-256 is `fe271a1762cc48a8b10e74d4f8ee12087f0ad19d0120a46c42028f58e1cb391d`. Copy the matching tar to a disposable Docker host, verify the archive digest and OCI manifest, configuration and layer digests, then load it with docker load. The 29 December readback and reload on the build host passed all 19 origin cases. A cold-host recovery remains a separate check.
 
-## Switch and abort
+## Repeating the test
 
-1. Obtain the Developer window, verify a working apex certificate before any switch, and repeat the probes against the staged edge with the intended host and SNI. Recheck the authoritative A and AAAA records. Stop on drift. The original apex A is an alias to d2da54idgcr11s.cloudfront.net. Its alias hosted zone is Z2FDTNDATAQYW2 with target health evaluation disabled. There was no apex AAAA. Leave interviews.aisl.click and certificate validation records untouched.
-2. Keep the CloudFront origin available even after DNS convergence. For an ingress rollback, replace only the site's HTTPS upstream and upstream Host with d2da54idgcr11s.cloudfront.net. Check live config against disk first, validate the candidate, reload gracefully and recheck other virtual hosts. Avoid proxying to the apex itself, which could create a loop.
-3. Switch only the approved apex record in zone Z06992922NBRPVM46V95U. Run the apex probe, confirm the served origin independently and check external resolvers. On any failure restore the original alias immediately and route cached clients at the new edge back to CloudFront. Verify both paths and record the time and cause. Hold both endpoints through the agreed rollback interval.
+Change only the test site's HTTPS upstream and upstream Host. Use the independent CloudFront origin above to rehearse rollback. Check live config against disk first, validate the candidate, reload gracefully and recheck other virtual hosts. Avoid proxying to the apex itself, which could create a loop.
+
+Run both protocol probes after each change. Restore the last passing configuration immediately on a mismatch. Finish with the test edge pointing at the Coolify origin. This exercise covers routing only. A stateful app also needs a write fence, full reconciliation and a verified recovery path before traffic can return to its previous writer.
