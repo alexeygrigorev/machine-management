@@ -3,7 +3,7 @@ set -eu
 [[ "$1" =~ ^[a-z0-9-]+$ && "$IMAGE" =~ (^|@)sha256:[a-f0-9]{64}$ && "$PORT" =~ ^[0-9]{4,5}$ ]]
 extra=()
 if [[ "${INDEX_DIR:-}" ]]; then
-  [[ "$INDEX_DIR" == "/run/exit-wake/$1/index" ]]
+  [[ "$INDEX_DIR" == "/var/lib/exit-wake/$1/index" ]]
   extra+=(--mount "type=bind,src=$INDEX_DIR,dst=/index,readonly")
 fi
 docker run --no-healthcheck --pull=never --rm --detach --name "exit-wake-$1" \

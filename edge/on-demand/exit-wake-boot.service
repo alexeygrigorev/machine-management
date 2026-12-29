@@ -1,0 +1,20 @@
+[Unit]
+Description=Restore private on-demand listeners after Docker and the Coolify proxy
+Wants=network-online.target
+Requires=docker.service
+After=docker.service ufw.service network-online.target
+PartOf=docker.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/python3 -IB /usr/local/lib/exit-wake/boot.py start
+ExecStop=/usr/bin/python3 -IB /usr/local/lib/exit-wake/boot.py stop
+Restart=on-failure
+RestartSec=15s
+TimeoutStartSec=90s
+TimeoutStopSec=45s
+
+[Install]
+WantedBy=multi-user.target

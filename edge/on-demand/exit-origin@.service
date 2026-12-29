@@ -7,8 +7,8 @@ StopWhenUnneeded=yes
 [Service]
 Type=oneshot
 RemainAfterExit=yes
-EnvironmentFile=/run/exit-wake/%i.env
-ExecStart=/bin/bash /run/exit-wake/launch %i
-ExecStopPost=/bin/bash /run/exit-wake/stop %i
+EnvironmentFile=/etc/exit-wake/%i.env
+ExecStart=/bin/bash /usr/local/lib/exit-wake/launch %i
+ExecStopPost=/bin/bash /usr/local/lib/exit-wake/stop %i
 TimeoutStartSec=20s
 TimeoutStopSec=15s

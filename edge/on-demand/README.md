@@ -1,15 +1,31 @@
 # HTTP wake rehearsal on contabo-b
 
-One socket unit accepts queued connections from the existing Traefik bridge. Systemd starts the digest-pinned origin first, then starts its unprivileged TCP forwarder after local readiness succeeds. The forwarder exits once connections drain and the idle interval elapses. StopWhenUnneeded releases the origin. The socket remains bound. No application request is replayed. Long-lived connections extend the active period.
+Traefik connects to a private socket. Systemd queues the first connections until the pinned origin passes a local readiness probe, then starts the unprivileged TCP forwarder. The forwarder exits after connections drain and the idle interval elapses. StopWhenUnneeded releases the origin. Only the socket remains. Requests are never replayed. A long-lived client can extend the active period.
 
-## Test-only configuration
+## Persistent staging layout
 
-The AISL example is specific to the current bridge, proxy address and external probe host. Recheck all three after any network change. Stage only on an unused hostname, bridge port and loopback port. Never route a production name with this sample.
+- Place the three unit templates and exit-wake-boot.service in /etc/systemd/system. Install boot.py, launch and stop in /usr/local/lib/exit-wake, owned by root with mode 0755. Put the two non-secret environment files in /etc/exit-wake with mode 0644. The search rehearsal needs the verified synthetic search-index.zsx under /var/lib/exit-wake/search/index.
+- Check listener and loopback port availability. Preload both images and verify the image IDs and revisions. The search fixture uses a local image ID. Keep these images available when pruning stopped containers. Check the bridge gateway against the Traefik backend URL.
+- Reload systemd and enable and start exit-wake-boot.service. It runs after Docker and UFW, waits for the running Coolify proxy by retrying on failure, and discovers its current address and bridge. It recreates the two socket drop-ins and narrow firewall rules, then starts only the sockets. Drop-ins and rule bookkeeping in /run are disposable. A changed bridge gateway requires operator review.
+- Use aisl.yml in the watched Traefik directory. Only the operator and test edge may reach the wake hostname. Unexpected direct clients now get 403. Previously their unmatched requests reached the shared 503 fallback. The public [test edge](../aisl-click/README.md) handles plain HTTP and HTTPS. Do not add upstream health polling.
+- After replacing the Coolify proxy or reloading UFW independently, drain test traffic and restart exit-wake-boot.service to reconcile addresses and rules. For teardown withdraw the test route first, wait for idle, then disable and stop exit-wake-boot.service.
 
-1. Pre-pull the exact digest in aisl.env and check its source revision and architecture. Check for port, unit and container name collisions.
-2. Install launch, stop and the non-secret instance environment in root-owned /run/exit-wake. Install the three templates in /run/systemd/system and aisl.conf as exit-wake@aisl.socket.d/override.conf under that directory. Verify the units, reload systemd and start only exit-wake@aisl.socket.
-3. Permit the proxy's exact source IP on the specified bridge interface to the listener IP and port only. Keep the listener off public interfaces. Install aisl.yml in the watched Traefik dynamic directory. Confirm a trusted certificate and restrict probes to the designated sources, including the test edge. Never add a periodic upstream health check.
-4. Check for inactive origin and forwarder and no matching container before each cold trial. Test a single request and a simultaneous burst, compare the [redirect cases](../aisl-click/check.py), and confirm both services exit after the final request. Record latency from the probe host, including TLS.
-5. For teardown withdraw the test route, drain clients, stop the socket and both services, and withdraw the exact temporary firewall rule. Runtime units and firewall rules do not survive a reboot. The dynamic route is persistent and must be withdrawn separately.
+## Verification
 
-For a read-only search index, set INDEX_DIR to /run/exit-wake/ followed by the instance name and /index. The test accepts either a pinned registry manifest or a verified local image ID. The staging sample does not inject credentials. Stateful adapters must obtain runtime identity securely, keep a separate writer fence and close their connection pools when stopped. Keep scheduled work outside HTTP containers.
+Run the following on the allowed operator host before a maintenance window. Record the current boot ID.
+
+```sh
+python3 edge/on-demand/check-boot.py
+```
+
+After an approved host reboot, pass the recorded value with `--previous-boot-id`. The command fails on the same boot ID. It checks unit persistence, bridge rules, idle state, direct HTTPS and both public test edge protocols. The command never reboots the machine.
+
+On 29 December 2026 systemd's simulated default boot transaction with empty /run included Docker and exit-wake-boot.service. On the running server, with the test edge on CloudFront, the operator stopped both listeners, withdrew their runtime units and rules and started the persistent boot service. Both listeners and rules returned. Direct HTTPS passed 19/19 and the restored edge passed 38/38. The synthetic PodWiki query passed cold and warm, then the container exited. This drill did not restart shared production services or the host kernel.
+
+## AISL apex identity
+
+The encrypted host credential on contabo-obs is named aisl-apex. Only root can read its sealed bundle. The production certificate for aisl.click expires 29 March 2027 at 13:10:29 UTC. Plan renewal by 27 February via the authoritative DNS operator. Preserve the existing validation TXT until authorized cleanup. No automatic renewal is configured.
+
+The operator passes CASES from the redirect checker and the session ID to check() in prove-apex.py over SSH on contabo-obs. The probe decrypts in memory, supplies JSON to an isolated Caddy process over stdin, disables config persistence and verifies normal chain validation, SNI and redirect semantics on loopback port 18443. It stops the test container afterward. Public traffic still uses AWS. Install the identity on the selected production ingress and retest before any switch.
+
+Stateful origins must obtain runtime identity securely, keep a separate writer fence and close their connection pools when stopped. Keep scheduled work outside HTTP containers.
