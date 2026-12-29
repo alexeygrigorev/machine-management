@@ -1,0 +1,694 @@
+{
+  "contabo": [
+    {
+      "destination": "sandbox-dapier-backups",
+      "owner": "Dapier",
+      "track": "Stage 4 \u00b7 Dapier backbone",
+      "sources": [
+        {
+          "name": "dapier-backups-817685572750",
+          "owner": "Dapier",
+          "objects": 570,
+          "gib": 8.3296,
+          "versioning": "\u2014",
+          "sse": "AES256",
+          "destination": "sandbox-dapier-backups"
+        }
+      ],
+      "objects": 570,
+      "gib": 8.3296,
+      "versioning": "Off",
+      "lifecycle": "30d current expiry after backup owner approval",
+      "visibility": "Private",
+      "target_encryption": "Provider at-rest + HTTPS",
+      "access_identity": "dapier-backups",
+      "consumers": "Backup writer and isolated restore job"
+    },
+    {
+      "destination": "sandbox-dapier-mail",
+      "owner": "Dapier",
+      "track": "Stage 4 \u00b7 Dapier backbone",
+      "sources": [
+        {
+          "name": "dapier-mail-817685572750",
+          "owner": "Dapier",
+          "objects": 6,
+          "gib": 0.0002,
+          "versioning": "\u2014",
+          "sse": "AES256",
+          "destination": "sandbox-dapier-mail"
+        }
+      ],
+      "objects": 6,
+      "gib": 0.0002,
+      "versioning": "Off",
+      "lifecycle": "30d current expiry after mail rollback sign-off",
+      "visibility": "Private",
+      "target_encryption": "Provider at-rest + HTTPS",
+      "access_identity": "dapier-mail",
+      "consumers": "Mail ingress bridge and Dapier raw MIME/attachment reader"
+    },
+    {
+      "destination": "sandbox-dapier-render",
+      "owner": "Dapier",
+      "track": "Stage 4 \u00b7 Dapier backbone",
+      "sources": [
+        {
+          "name": "dapier-renderartifactsbucket-opdrxkkufwjt",
+          "owner": "Dapier",
+          "objects": 23,
+          "gib": 0.1431,
+          "versioning": "\u2014",
+          "sse": "AES256",
+          "destination": "sandbox-dapier-render"
+        }
+      ],
+      "objects": 23,
+      "gib": 0.1431,
+      "versioning": "Off",
+      "lifecycle": "30d current expiry after render parity",
+      "visibility": "Private",
+      "target_encryption": "Provider at-rest + HTTPS",
+      "access_identity": "dapier-render",
+      "consumers": "Renderer, workflow and download service"
+    },
+    {
+      "destination": "sandbox-dapier-transcripts",
+      "owner": "Dapier",
+      "track": "Stage 4 \u00b7 Dapier backbone",
+      "sources": [
+        {
+          "name": "dapier-zoom-transcripts-817685572750",
+          "owner": "Dapier",
+          "objects": 4,
+          "gib": 0.0004,
+          "versioning": "Enabled",
+          "sse": "AES256",
+          "destination": "sandbox-dapier-transcripts"
+        }
+      ],
+      "objects": 4,
+      "gib": 0.0004,
+      "versioning": "Enabled",
+      "lifecycle": "No expiry",
+      "visibility": "Private",
+      "target_encryption": "Provider at-rest + HTTPS",
+      "access_identity": "dapier-transcripts",
+      "consumers": "Zoom transcript ingestion and workflow reader"
+    },
+    {
+      "destination": "sandbox-datamailer",
+      "owner": "Datamailer",
+      "track": "Stage 5 \u00b7 Mail migration",
+      "sources": [
+        {
+          "name": "datamailer-sandbox-817685572750-inbound-mail",
+          "owner": "Datamailer",
+          "objects": 1,
+          "gib": 0.042,
+          "versioning": "\u2014",
+          "sse": "AES256",
+          "destination": "sandbox-datamailer"
+        }
+      ],
+      "objects": 1,
+      "gib": 0.042,
+      "versioning": "Off",
+      "lifecycle": "14d/60d current expiry after filter and retention parity",
+      "visibility": "Private",
+      "target_encryption": "Provider at-rest + HTTPS",
+      "access_identity": "datamailer-inbound",
+      "consumers": "Datamailer/Relay-compatible ingress, archive replay"
+    },
+    {
+      "destination": "sandbox-dataops-bookkeeping",
+      "owner": "DataOps",
+      "track": "Stage 3 \u00b7 DataOps backbone",
+      "sources": [
+        {
+          "name": "dataops-v1-bookkeepingdocumentsbucket-k5bud5suzf8k",
+          "owner": "DataOps",
+          "objects": 743,
+          "gib": 0.0672,
+          "versioning": "Enabled",
+          "sse": "aws:kms",
+          "destination": "sandbox-dataops-bookkeeping"
+        }
+      ],
+      "objects": 743,
+      "gib": 0.0672,
+      "versioning": "Enabled",
+      "lifecycle": "Retain versions; source archives noncurrent at 90d",
+      "visibility": "Private",
+      "target_encryption": "App envelope encryption + at-rest",
+      "access_identity": "dataops-bookkeeping",
+      "consumers": "Bookkeeping document service"
+    },
+    {
+      "destination": "sandbox-dataops-email",
+      "owner": "DataOps",
+      "track": "Stage 3 \u00b7 DataOps backbone",
+      "sources": [
+        {
+          "name": "dataops-v1-emaildocumentsbucket-1dbv70hrd4al",
+          "owner": "DataOps",
+          "objects": 172,
+          "gib": 0.032,
+          "versioning": "Enabled",
+          "sse": "aws:kms",
+          "destination": "sandbox-dataops-email"
+        }
+      ],
+      "objects": 172,
+      "gib": 0.032,
+      "versioning": "Enabled",
+      "lifecycle": "Retain versions; source archives noncurrent at 90d",
+      "visibility": "Private",
+      "target_encryption": "App envelope encryption + at-rest",
+      "access_identity": "dataops-email",
+      "consumers": "Email document and mail workflow service"
+    },
+    {
+      "destination": "sandbox-dataops-export",
+      "owner": "DataOps",
+      "track": "Stage 3 \u00b7 DataOps backbone",
+      "sources": [
+        {
+          "name": "dataops-v1-dataopsexportarchivebucket-iqwwwmalyjbl",
+          "owner": "DataOps",
+          "objects": 1690,
+          "gib": 0.7171,
+          "versioning": "Enabled",
+          "sse": "AES256",
+          "destination": "sandbox-dataops-export"
+        }
+      ],
+      "objects": 1690,
+      "gib": 0.7171,
+      "versioning": "Enabled",
+      "lifecycle": "90d current expiry; preserve source 90d/365d version windows",
+      "visibility": "Private",
+      "target_encryption": "Provider at-rest + HTTPS",
+      "access_identity": "dataops-export",
+      "consumers": "Export writer and authorized archive retrieval"
+    },
+    {
+      "destination": "sandbox-dataops-knowledge-backups",
+      "owner": "DataOps",
+      "track": "Stage 3 \u00b7 DataOps backbone",
+      "sources": [
+        {
+          "name": "dataops-knowledge-backups-817685572750-eu-west-1",
+          "owner": "DataOps",
+          "objects": 246,
+          "gib": 11.1604,
+          "versioning": "Enabled",
+          "sse": "AES256",
+          "destination": "sandbox-dataops-knowledge-backups"
+        }
+      ],
+      "objects": 246,
+      "gib": 11.1604,
+      "versioning": "Enabled",
+      "lifecycle": "Preserve 365d noncurrent window and archive recovery",
+      "visibility": "Private",
+      "target_encryption": "Provider at-rest + HTTPS",
+      "access_identity": "dataops-knowledge-backups",
+      "consumers": "Knowledge backup/restore jobs"
+    },
+    {
+      "destination": "sandbox-dataops-knowledge-protected",
+      "owner": "DataOps",
+      "track": "Stage 3 \u00b7 DataOps backbone",
+      "sources": [
+        {
+          "name": "dataops-knowledge-protected-817685572750-eu-west-1",
+          "owner": "DataOps",
+          "objects": 5828,
+          "gib": 31.7786,
+          "versioning": "Enabled",
+          "sse": "AES256",
+          "destination": "sandbox-dataops-knowledge-protected"
+        }
+      ],
+      "objects": 5828,
+      "gib": 31.7786,
+      "versioning": "Enabled",
+      "lifecycle": "Retain; source transitions at 365d",
+      "visibility": "Private",
+      "target_encryption": "Provider at-rest + HTTPS",
+      "access_identity": "dataops-knowledge-protected",
+      "consumers": "Authorized knowledge backend and worker"
+    },
+    {
+      "destination": "sandbox-dataops-knowledge-source",
+      "owner": "DataOps",
+      "track": "Stage 3 \u00b7 DataOps backbone",
+      "sources": [
+        {
+          "name": "dataops-knowledge-source-817685572750-eu-west-1",
+          "owner": "DataOps",
+          "objects": 13927,
+          "gib": 2.5739,
+          "versioning": "Enabled",
+          "sse": "AES256",
+          "destination": "sandbox-dataops-knowledge-source"
+        }
+      ],
+      "objects": 13927,
+      "gib": 2.5739,
+      "versioning": "Enabled",
+      "lifecycle": "No expiry",
+      "visibility": "Private",
+      "target_encryption": "Provider at-rest + HTTPS",
+      "access_identity": "dataops-knowledge-source",
+      "consumers": "Knowledge ingestion and indexing worker"
+    },
+    {
+      "destination": "sandbox-dataops-sponsor-private",
+      "owner": "DataOps",
+      "track": "Stage 3 \u00b7 DataOps backbone",
+      "sources": [
+        {
+          "name": "dataops-v1-sponsorcommunicationprivatearchivebucke-mf45dn0no2ho",
+          "owner": "DataOps",
+          "objects": null,
+          "gib": null,
+          "versioning": "Enabled",
+          "sse": "aws:kms",
+          "destination": "sandbox-dataops-sponsor-private"
+        }
+      ],
+      "objects": null,
+      "gib": null,
+      "versioning": "Enabled",
+      "lifecycle": "Preserve 365d noncurrent window",
+      "visibility": "Private",
+      "target_encryption": "App envelope encryption + at-rest",
+      "access_identity": "dataops-sponsor-private",
+      "consumers": "Dedicated sponsor-archive reader/writer"
+    },
+    {
+      "destination": "sandbox-dataops-task-files",
+      "owner": "DataOps",
+      "track": "Stage 3 \u00b7 DataOps backbone",
+      "sources": [
+        {
+          "name": "dataops-v1-taskfilesbucket-r1aa5zd9bdgg",
+          "owner": "DataOps",
+          "objects": 1512,
+          "gib": 1.2637,
+          "versioning": "Enabled",
+          "sse": "AES256",
+          "destination": "sandbox-dataops-task-files"
+        }
+      ],
+      "objects": 1512,
+      "gib": 1.2637,
+      "versioning": "Enabled",
+      "lifecycle": "Retain versions; source archives noncurrent at 90d",
+      "visibility": "Private",
+      "target_encryption": "Provider at-rest + HTTPS",
+      "access_identity": "dataops-task-files",
+      "consumers": "Tasks API/MCP backend and authorized file delivery"
+    },
+    {
+      "destination": "sandbox-personal-finance",
+      "owner": "Personal Finance",
+      "track": "Conditional \u00b7 owner decision",
+      "sources": [
+        {
+          "name": "personal-finance-documents-817685572750",
+          "owner": "Personal Finance",
+          "objects": 369,
+          "gib": 0.2992,
+          "versioning": "Enabled",
+          "sse": "AES256",
+          "destination": "sandbox-personal-finance"
+        }
+      ],
+      "objects": 369,
+      "gib": 0.2992,
+      "versioning": "Enabled",
+      "lifecycle": "Retain; clean up incomplete multipart uploads",
+      "visibility": "Private",
+      "target_encryption": "App envelope encryption + at-rest",
+      "access_identity": "personal-finance-documents",
+      "consumers": "Authenticated document app and restore job"
+    },
+    {
+      "destination": "sandbox-relay-sandbox",
+      "owner": "Relay sandbox",
+      "track": "Stage 5 \u00b7 Mail migration",
+      "sources": [
+        {
+          "name": "relay-sandbox-817685572750-eu-west-1-inbound-mail",
+          "owner": "Relay sandbox",
+          "objects": 1,
+          "gib": 0.0,
+          "versioning": "\u2014",
+          "sse": "AES256",
+          "destination": "sandbox-relay-sandbox"
+        }
+      ],
+      "objects": 1,
+      "gib": 0.0,
+      "versioning": "Off",
+      "lifecycle": "60d current expiry after mail rollback sign-off",
+      "visibility": "Private",
+      "target_encryption": "Provider at-rest + HTTPS",
+      "access_identity": "relay-sandbox-mail",
+      "consumers": "Relay mail bridge, archive importer and replay worker"
+    }
+  ],
+  "archive": [
+    {
+      "destination": "GHCR + Storagebox sandbox/deploy",
+      "owner": "Shared SAM deploy",
+      "track": "Stage 1 release images and encrypted package/version archive",
+      "sources": [
+        {
+          "name": "aws-sam-cli-managed-default-samclisourcebucket-dgwncwijmnpd",
+          "owner": "Shared SAM deploy",
+          "objects": 6445,
+          "gib": 71.5944,
+          "versioning": "Enabled",
+          "sse": "aws:kms",
+          "destination": "GHCR + Storagebox sandbox/deploy"
+        }
+      ],
+      "objects": 6445,
+      "gib": 71.5944
+    },
+    {
+      "destination": "Storagebox sandbox/experiments/banner",
+      "owner": "Banner Generator",
+      "track": "Archive experiments after owner review",
+      "sources": [
+        {
+          "name": "banner-generator-sandbox-outputs-032076cb",
+          "owner": "Banner Generator",
+          "objects": 1,
+          "gib": 0.0,
+          "versioning": "\u2014",
+          "sse": "AES256",
+          "destination": "Storagebox sandbox/experiments/banner"
+        },
+        {
+          "name": "banner-generator-sandbox-templates-032076cb",
+          "owner": "Banner Generator",
+          "objects": 19,
+          "gib": 0.0017,
+          "versioning": "\u2014",
+          "sse": "AES256",
+          "destination": "Storagebox sandbox/experiments/banner"
+        }
+      ],
+      "objects": 20,
+      "gib": 0.0017
+    },
+    {
+      "destination": "Storagebox sandbox/experiments/scanlet",
+      "owner": "Scanlet",
+      "track": "Archive experiments after owner review",
+      "sources": [
+        {
+          "name": "scanlet-test-data-817685572750",
+          "owner": "Scanlet",
+          "objects": 72,
+          "gib": 0.0092,
+          "versioning": "\u2014",
+          "sse": "AES256",
+          "destination": "Storagebox sandbox/experiments/scanlet"
+        }
+      ],
+      "objects": 72,
+      "gib": 0.0092
+    },
+    {
+      "destination": "Storagebox sandbox/iac-state",
+      "owner": "Datamailer",
+      "track": "Stage 5 encrypted versioned IaC-state backup",
+      "sources": [
+        {
+          "name": "datamailer-sandbox-817685572750-us-east-1-tfstate",
+          "owner": "Datamailer",
+          "objects": 903,
+          "gib": 0.014,
+          "versioning": "Enabled",
+          "sse": "AES256",
+          "destination": "Storagebox sandbox/iac-state"
+        }
+      ],
+      "objects": 903,
+      "gib": 0.014
+    },
+    {
+      "destination": "Storagebox sandbox/legacy-backups",
+      "owner": "Shared backup",
+      "track": "Stage 5 encrypted legacy backups and escrow restore",
+      "sources": [
+        {
+          "name": "dtc-prod-data-backup-817685572750-eu-west-1",
+          "owner": "Shared backup",
+          "objects": 2308,
+          "gib": 7.407,
+          "versioning": "\u2014",
+          "sse": "AES256",
+          "destination": "Storagebox sandbox/legacy-backups"
+        }
+      ],
+      "objects": 2308,
+      "gib": 7.407
+    }
+  ],
+  "stays_on_aws": [
+    {
+      "destination": "sandbox-ai-engineering-gym",
+      "owner": "AI Engineering Gym",
+      "track": "Small-app amendment. Keep AWS source(s).",
+      "sources": [
+        {
+          "name": "ai-eng-gym-deploy-817685572750-eu-west-1",
+          "owner": "AI Engineering Gym",
+          "objects": 15,
+          "gib": 0.0726,
+          "versioning": "\u2014",
+          "sse": "AES256",
+          "destination": "sandbox-ai-engineering-gym"
+        }
+      ],
+      "objects": 15,
+      "gib": 0.0726
+    },
+    {
+      "destination": "sandbox-ai-system-design-studio",
+      "owner": "AI System Design Studio",
+      "track": "Small-app amendment. Keep AWS source(s).",
+      "sources": [
+        {
+          "name": "ai-sds-deploy-817685572750-eu-west-1",
+          "owner": "AI System Design Studio",
+          "objects": 19,
+          "gib": 0.0076,
+          "versioning": "\u2014",
+          "sse": "AES256",
+          "destination": "sandbox-ai-system-design-studio"
+        }
+      ],
+      "objects": 19,
+      "gib": 0.0076
+    },
+    {
+      "destination": "sandbox-aisl-click",
+      "owner": "AISL Click",
+      "track": "Small-app amendment. Keep AWS source(s).",
+      "sources": [
+        {
+          "name": "aisl-click-artifacts-817685572750",
+          "owner": "AISL Click",
+          "objects": 8,
+          "gib": 0.0061,
+          "versioning": "Enabled",
+          "sse": "AES256",
+          "destination": "sandbox-aisl-click"
+        }
+      ],
+      "objects": 8,
+      "gib": 0.0061
+    },
+    {
+      "destination": "sandbox-boulder-plan",
+      "owner": "Boulder Plan",
+      "track": "Small-app amendment. Keep AWS source(s).",
+      "sources": [
+        {
+          "name": "boulder-plan-deploy-817685572750-eu-west-1",
+          "owner": "Boulder Plan",
+          "objects": 9,
+          "gib": 0.0227,
+          "versioning": "\u2014",
+          "sse": "AES256",
+          "destination": "sandbox-boulder-plan"
+        }
+      ],
+      "objects": 9,
+      "gib": 0.0227
+    },
+    {
+      "destination": "sandbox-openscan",
+      "owner": "OpenScan",
+      "track": "Small-app amendment. Keep AWS source(s).",
+      "sources": [
+        {
+          "name": "openscan-uploads-817685572750-eu-west-1",
+          "owner": "OpenScan",
+          "objects": 99,
+          "gib": 0.0607,
+          "versioning": "\u2014",
+          "sse": "AES256",
+          "destination": "sandbox-openscan"
+        }
+      ],
+      "objects": 99,
+      "gib": 0.0607
+    },
+    {
+      "destination": "sandbox-pocketshell-static",
+      "owner": "PocketShell Web",
+      "track": "Small-app amendment. Keep AWS source(s).",
+      "sources": [
+        {
+          "name": "pocketshell-web-deploy-817685572750-eu-west-1",
+          "owner": "PocketShell Web",
+          "objects": 1,
+          "gib": 0.0029,
+          "versioning": "\u2014",
+          "sse": "AES256",
+          "destination": "sandbox-pocketshell-static"
+        },
+        {
+          "name": "pocketshell-web-site-817685572750-eu-west-1",
+          "owner": "PocketShell Web",
+          "objects": 3088,
+          "gib": 0.1118,
+          "versioning": "Enabled",
+          "sse": "AES256",
+          "destination": "sandbox-pocketshell-static"
+        }
+      ],
+      "objects": 3089,
+      "gib": 0.1147
+    },
+    {
+      "destination": "sandbox-pocketshell-sync",
+      "owner": "PocketShell Sync",
+      "track": "Small-app amendment. Keep AWS source(s).",
+      "sources": [
+        {
+          "name": "pocketshell-sync-deploy-817685572750-eu-west-1",
+          "owner": "PocketShell Sync",
+          "objects": 38,
+          "gib": 0.0015,
+          "versioning": "\u2014",
+          "sse": "AES256",
+          "destination": "sandbox-pocketshell-sync"
+        }
+      ],
+      "objects": 38,
+      "gib": 0.0015
+    },
+    {
+      "destination": "sandbox-screenshots",
+      "owner": "Screenshots",
+      "track": "Small-app amendment. Keep AWS source(s).",
+      "sources": [
+        {
+          "name": "sandbox-screenshots-817685572750-eu-west-1",
+          "owner": "Screenshots",
+          "objects": 69,
+          "gib": 0.012,
+          "versioning": "\u2014",
+          "sse": "AES256",
+          "destination": "sandbox-screenshots"
+        }
+      ],
+      "objects": 69,
+      "gib": 0.012
+    },
+    {
+      "destination": "sandbox-snaptask",
+      "owner": "SnapTask",
+      "track": "Small-app amendment. Keep AWS source(s).",
+      "sources": [
+        {
+          "name": "snaptask-files-mm5dpg5a3lhz",
+          "owner": "SnapTask",
+          "objects": 1,
+          "gib": 0.0075,
+          "versioning": "\u2014",
+          "sse": "AES256",
+          "destination": "sandbox-snaptask"
+        }
+      ],
+      "objects": 1,
+      "gib": 0.0075
+    },
+    {
+      "destination": "sandbox-solo-ai-berlin",
+      "owner": "Solo AI Berlin",
+      "track": "Small-app amendment. Keep AWS source(s).",
+      "sources": [
+        {
+          "name": "solo-ai-berlin-deploy-817685572750-eu-west-1",
+          "owner": "Solo AI Berlin",
+          "objects": 7,
+          "gib": 0.008,
+          "versioning": "\u2014",
+          "sse": "AES256",
+          "destination": "sandbox-solo-ai-berlin"
+        }
+      ],
+      "objects": 7,
+      "gib": 0.008
+    }
+  ],
+  "totals": {
+    "contabo": {
+      "source_rows": 15,
+      "known_objects": 25092,
+      "known_gib": 56.4074,
+      "unmeasured_rows": 1
+    },
+    "archive": {
+      "source_rows": 6,
+      "known_objects": 9748,
+      "known_gib": 79.0263,
+      "unmeasured_rows": 0
+    },
+    "stays_on_aws": {
+      "source_rows": 11,
+      "known_objects": 3354,
+      "known_gib": 0.3134,
+      "unmeasured_rows": 0
+    },
+    "inventory": {
+      "source_rows": 32,
+      "known_objects": 38194,
+      "known_gib": 135.7471,
+      "unmeasured_rows": 1
+    }
+  },
+  "capacity": {
+    "region": "EU",
+    "increment_gb": 250,
+    "initial_increments": 1,
+    "budget_max_increments": 2,
+    "eur_per_increment_month": 2.49,
+    "vat_rate": 0.19,
+    "additional_version_gib": 25,
+    "growth_reserve_gib": 50,
+    "planned_gib": 131.4074,
+    "unallocated_gib": 101.4232
+  }
+}

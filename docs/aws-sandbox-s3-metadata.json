@@ -1,0 +1,1170 @@
+{
+  "account": "817685572750",
+  "buckets": [
+    {
+      "cors": [],
+      "encryption": [
+        {
+          "bucket_key_enabled": false,
+          "sse": "AES256"
+        }
+      ],
+      "lifecycle": [],
+      "name": "ai-eng-gym-deploy-817685572750-eu-west-1",
+      "noncurrent": {
+        "bytes": 0,
+        "complete": true,
+        "pages": 0,
+        "versions": 0
+      },
+      "notifications": {
+        "eventbridge": false
+      },
+      "public_access_block": {
+        "BlockPublicAcls": true,
+        "BlockPublicPolicy": true,
+        "IgnorePublicAcls": true,
+        "RestrictPublicBuckets": true
+      },
+      "region": "eu-west-1",
+      "versioning": "Unversioned"
+    },
+    {
+      "cors": [],
+      "encryption": [
+        {
+          "bucket_key_enabled": false,
+          "sse": "AES256"
+        }
+      ],
+      "lifecycle": [],
+      "name": "ai-sds-deploy-817685572750-eu-west-1",
+      "noncurrent": {
+        "bytes": 0,
+        "complete": true,
+        "pages": 0,
+        "versions": 0
+      },
+      "notifications": {
+        "eventbridge": false
+      },
+      "public_access_block": {
+        "BlockPublicAcls": true,
+        "BlockPublicPolicy": true,
+        "IgnorePublicAcls": true,
+        "RestrictPublicBuckets": true
+      },
+      "region": "eu-west-1",
+      "versioning": "Unversioned"
+    },
+    {
+      "cors": [],
+      "encryption": [
+        {
+          "bucket_key_enabled": false,
+          "sse": "AES256"
+        }
+      ],
+      "lifecycle": [],
+      "name": "aisl-click-artifacts-817685572750",
+      "noncurrent": {
+        "bytes": 5764394,
+        "complete": true,
+        "pages": 1,
+        "versions": 7
+      },
+      "notifications": {
+        "eventbridge": false
+      },
+      "public_access_block": {
+        "BlockPublicAcls": true,
+        "BlockPublicPolicy": true,
+        "IgnorePublicAcls": true,
+        "RestrictPublicBuckets": true
+      },
+      "region": "eu-west-1",
+      "versioning": "Enabled"
+    },
+    {
+      "cors": [],
+      "encryption": [
+        {
+          "bucket_key_enabled": false,
+          "sse": "aws:kms"
+        }
+      ],
+      "lifecycle": [],
+      "name": "aws-sam-cli-managed-default-samclisourcebucket-dgwncwijmnpd",
+      "noncurrent": {
+        "bytes": 492397,
+        "complete": true,
+        "pages": 7,
+        "versions": 8
+      },
+      "notifications": {
+        "eventbridge": false
+      },
+      "public_access_block": {
+        "BlockPublicAcls": true,
+        "BlockPublicPolicy": true,
+        "IgnorePublicAcls": true,
+        "RestrictPublicBuckets": true
+      },
+      "region": "eu-west-1",
+      "versioning": "Enabled"
+    },
+    {
+      "cors": [],
+      "encryption": [
+        {
+          "bucket_key_enabled": false,
+          "sse": "AES256"
+        }
+      ],
+      "lifecycle": [],
+      "name": "banner-generator-sandbox-outputs-032076cb",
+      "noncurrent": {
+        "bytes": 0,
+        "complete": true,
+        "pages": 0,
+        "versions": 0
+      },
+      "notifications": {
+        "eventbridge": false
+      },
+      "public_access_block": {
+        "BlockPublicAcls": true,
+        "BlockPublicPolicy": true,
+        "IgnorePublicAcls": true,
+        "RestrictPublicBuckets": true
+      },
+      "region": "eu-west-1",
+      "versioning": "Unversioned"
+    },
+    {
+      "cors": [],
+      "encryption": [
+        {
+          "bucket_key_enabled": false,
+          "sse": "AES256"
+        }
+      ],
+      "lifecycle": [],
+      "name": "banner-generator-sandbox-templates-032076cb",
+      "noncurrent": {
+        "bytes": 0,
+        "complete": true,
+        "pages": 0,
+        "versions": 0
+      },
+      "notifications": {
+        "eventbridge": false
+      },
+      "public_access_block": {
+        "BlockPublicAcls": true,
+        "BlockPublicPolicy": true,
+        "IgnorePublicAcls": true,
+        "RestrictPublicBuckets": true
+      },
+      "region": "eu-west-1",
+      "versioning": "Unversioned"
+    },
+    {
+      "cors": [],
+      "encryption": [
+        {
+          "bucket_key_enabled": false,
+          "sse": "AES256"
+        }
+      ],
+      "lifecycle": [],
+      "name": "boulder-plan-deploy-817685572750-eu-west-1",
+      "noncurrent": {
+        "bytes": 0,
+        "complete": true,
+        "pages": 0,
+        "versions": 0
+      },
+      "notifications": {
+        "eventbridge": false
+      },
+      "public_access_block": {
+        "BlockPublicAcls": true,
+        "BlockPublicPolicy": true,
+        "IgnorePublicAcls": true,
+        "RestrictPublicBuckets": true
+      },
+      "region": "eu-west-1",
+      "versioning": "Unversioned"
+    },
+    {
+      "cors": [],
+      "encryption": [
+        {
+          "bucket_key_enabled": false,
+          "sse": "AES256"
+        }
+      ],
+      "lifecycle": [
+        {
+          "Expiration": {
+            "Days": 30
+          },
+          "filtered": true,
+          "status": "Enabled"
+        }
+      ],
+      "name": "dapier-backups-817685572750",
+      "noncurrent": {
+        "bytes": 0,
+        "complete": true,
+        "pages": 0,
+        "versions": 0
+      },
+      "notifications": {
+        "eventbridge": false
+      },
+      "public_access_block": {
+        "BlockPublicAcls": true,
+        "BlockPublicPolicy": true,
+        "IgnorePublicAcls": true,
+        "RestrictPublicBuckets": true
+      },
+      "region": "eu-west-1",
+      "versioning": "Unversioned"
+    },
+    {
+      "cors": [],
+      "encryption": [
+        {
+          "bucket_key_enabled": false,
+          "sse": "AES256"
+        }
+      ],
+      "lifecycle": [
+        {
+          "Expiration": {
+            "Days": 30
+          },
+          "filtered": true,
+          "status": "Enabled"
+        }
+      ],
+      "name": "dapier-mail-817685572750",
+      "noncurrent": {
+        "bytes": 0,
+        "complete": true,
+        "pages": 0,
+        "versions": 0
+      },
+      "notifications": {
+        "eventbridge": false,
+        "lambda": [
+          {
+            "events": [
+              "s3:ObjectCreated:*"
+            ],
+            "filtered": false
+          }
+        ]
+      },
+      "public_access_block": {
+        "BlockPublicAcls": true,
+        "BlockPublicPolicy": true,
+        "IgnorePublicAcls": true,
+        "RestrictPublicBuckets": true
+      },
+      "region": "eu-west-1",
+      "versioning": "Unversioned"
+    },
+    {
+      "cors": [],
+      "encryption": [
+        {
+          "bucket_key_enabled": false,
+          "sse": "AES256"
+        }
+      ],
+      "lifecycle": [
+        {
+          "Expiration": {
+            "Days": 30
+          },
+          "filtered": true,
+          "status": "Enabled"
+        }
+      ],
+      "name": "dapier-renderartifactsbucket-opdrxkkufwjt",
+      "noncurrent": {
+        "bytes": 0,
+        "complete": true,
+        "pages": 0,
+        "versions": 0
+      },
+      "notifications": {
+        "eventbridge": false
+      },
+      "public_access_block": {
+        "BlockPublicAcls": true,
+        "BlockPublicPolicy": true,
+        "IgnorePublicAcls": true,
+        "RestrictPublicBuckets": true
+      },
+      "region": "eu-west-1",
+      "versioning": "Unversioned"
+    },
+    {
+      "cors": [],
+      "encryption": [
+        {
+          "bucket_key_enabled": false,
+          "sse": "AES256"
+        }
+      ],
+      "lifecycle": [],
+      "name": "dapier-zoom-transcripts-817685572750",
+      "noncurrent": {
+        "bytes": 0,
+        "complete": true,
+        "pages": 1,
+        "versions": 0
+      },
+      "notifications": {
+        "eventbridge": false
+      },
+      "public_access_block": {
+        "BlockPublicAcls": true,
+        "BlockPublicPolicy": true,
+        "IgnorePublicAcls": true,
+        "RestrictPublicBuckets": true
+      },
+      "region": "eu-west-1",
+      "versioning": "Enabled"
+    },
+    {
+      "cors": [],
+      "encryption": [
+        {
+          "bucket_key_enabled": false,
+          "sse": "AES256"
+        }
+      ],
+      "lifecycle": [
+        {
+          "Expiration": {
+            "Days": 60
+          },
+          "filtered": true,
+          "status": "Enabled"
+        },
+        {
+          "Expiration": {
+            "Days": 14
+          },
+          "filtered": true,
+          "status": "Enabled"
+        }
+      ],
+      "name": "datamailer-sandbox-817685572750-inbound-mail",
+      "noncurrent": {
+        "bytes": 0,
+        "complete": true,
+        "pages": 0,
+        "versions": 0
+      },
+      "notifications": {
+        "eventbridge": false
+      },
+      "public_access_block": {
+        "BlockPublicAcls": true,
+        "BlockPublicPolicy": true,
+        "IgnorePublicAcls": true,
+        "RestrictPublicBuckets": true
+      },
+      "region": "us-east-1",
+      "versioning": "Unversioned"
+    },
+    {
+      "cors": [],
+      "encryption": [
+        {
+          "bucket_key_enabled": false,
+          "sse": "AES256"
+        }
+      ],
+      "lifecycle": [],
+      "name": "datamailer-sandbox-817685572750-us-east-1-tfstate",
+      "noncurrent": {
+        "bytes": 14494847,
+        "complete": true,
+        "pages": 1,
+        "versions": 529
+      },
+      "notifications": {
+        "eventbridge": false
+      },
+      "public_access_block": {
+        "BlockPublicAcls": true,
+        "BlockPublicPolicy": true,
+        "IgnorePublicAcls": true,
+        "RestrictPublicBuckets": true
+      },
+      "region": "us-east-1",
+      "versioning": "Enabled"
+    },
+    {
+      "cors": [],
+      "encryption": [
+        {
+          "bucket_key_enabled": false,
+          "sse": "AES256"
+        }
+      ],
+      "lifecycle": [
+        {
+          "AbortIncompleteMultipartUpload": {
+            "DaysAfterInitiation": 7
+          },
+          "Transitions": [
+            {
+              "Days": 90,
+              "StorageClass": "STANDARD_IA"
+            },
+            {
+              "Days": 365,
+              "StorageClass": "DEEP_ARCHIVE"
+            }
+          ],
+          "filtered": true,
+          "status": "Enabled"
+        },
+        {
+          "NoncurrentVersionExpiration": {
+            "NoncurrentDays": 365
+          },
+          "filtered": true,
+          "status": "Enabled"
+        }
+      ],
+      "name": "dataops-knowledge-backups-817685572750-eu-west-1",
+      "noncurrent": {
+        "bytes": 56457,
+        "complete": true,
+        "pages": 1,
+        "versions": 82
+      },
+      "notifications": {
+        "eventbridge": false
+      },
+      "public_access_block": {
+        "BlockPublicAcls": true,
+        "BlockPublicPolicy": true,
+        "IgnorePublicAcls": true,
+        "RestrictPublicBuckets": true
+      },
+      "region": "eu-west-1",
+      "versioning": "Enabled"
+    },
+    {
+      "cors": [],
+      "encryption": [
+        {
+          "bucket_key_enabled": false,
+          "sse": "AES256"
+        }
+      ],
+      "lifecycle": [
+        {
+          "Transitions": [
+            {
+              "Days": 365,
+              "StorageClass": "STANDARD_IA"
+            }
+          ],
+          "filtered": true,
+          "status": "Enabled"
+        }
+      ],
+      "name": "dataops-knowledge-protected-817685572750-eu-west-1",
+      "noncurrent": {
+        "bytes": 0,
+        "complete": true,
+        "pages": 6,
+        "versions": 0
+      },
+      "notifications": {
+        "eventbridge": false
+      },
+      "public_access_block": {
+        "BlockPublicAcls": true,
+        "BlockPublicPolicy": true,
+        "IgnorePublicAcls": true,
+        "RestrictPublicBuckets": true
+      },
+      "region": "eu-west-1",
+      "versioning": "Enabled"
+    },
+    {
+      "cors": [],
+      "encryption": [
+        {
+          "bucket_key_enabled": false,
+          "sse": "AES256"
+        }
+      ],
+      "lifecycle": [],
+      "name": "dataops-knowledge-source-817685572750-eu-west-1",
+      "noncurrent": {
+        "bytes": 8707073,
+        "complete": true,
+        "pages": 14,
+        "versions": 3964
+      },
+      "notifications": {
+        "eventbridge": false
+      },
+      "public_access_block": {
+        "BlockPublicAcls": true,
+        "BlockPublicPolicy": true,
+        "IgnorePublicAcls": true,
+        "RestrictPublicBuckets": true
+      },
+      "region": "eu-west-1",
+      "versioning": "Enabled"
+    },
+    {
+      "cors": [],
+      "encryption": [
+        {
+          "bucket_key_enabled": true,
+          "sse": "aws:kms"
+        }
+      ],
+      "lifecycle": [
+        {
+          "AbortIncompleteMultipartUpload": {
+            "DaysAfterInitiation": 1
+          },
+          "filtered": true,
+          "status": "Enabled"
+        },
+        {
+          "NoncurrentVersionTransitions": [
+            {
+              "NoncurrentDays": 90,
+              "StorageClass": "GLACIER"
+            }
+          ],
+          "filtered": true,
+          "status": "Enabled"
+        }
+      ],
+      "name": "dataops-v1-bookkeepingdocumentsbucket-k5bud5suzf8k",
+      "noncurrent": {
+        "bytes": 268,
+        "complete": true,
+        "pages": 1,
+        "versions": 28
+      },
+      "notifications": {
+        "eventbridge": false
+      },
+      "public_access_block": {
+        "BlockPublicAcls": true,
+        "BlockPublicPolicy": true,
+        "IgnorePublicAcls": true,
+        "RestrictPublicBuckets": true
+      },
+      "region": "eu-west-1",
+      "versioning": "Enabled"
+    },
+    {
+      "cors": [],
+      "encryption": [
+        {
+          "bucket_key_enabled": false,
+          "sse": "AES256"
+        }
+      ],
+      "lifecycle": [
+        {
+          "NoncurrentVersionExpiration": {
+            "NoncurrentDays": 365
+          },
+          "filtered": true,
+          "status": "Enabled"
+        },
+        {
+          "AbortIncompleteMultipartUpload": {
+            "DaysAfterInitiation": 7
+          },
+          "Expiration": {
+            "Days": 90
+          },
+          "NoncurrentVersionExpiration": {
+            "NoncurrentDays": 90
+          },
+          "filtered": true,
+          "status": "Enabled"
+        }
+      ],
+      "name": "dataops-v1-dataopsexportarchivebucket-iqwwwmalyjbl",
+      "noncurrent": {
+        "bytes": 11395611,
+        "complete": true,
+        "pages": 2,
+        "versions": 19
+      },
+      "notifications": {
+        "eventbridge": false
+      },
+      "public_access_block": {
+        "BlockPublicAcls": true,
+        "BlockPublicPolicy": true,
+        "IgnorePublicAcls": true,
+        "RestrictPublicBuckets": true
+      },
+      "region": "eu-west-1",
+      "versioning": "Enabled"
+    },
+    {
+      "cors": [],
+      "encryption": [
+        {
+          "bucket_key_enabled": true,
+          "sse": "aws:kms"
+        }
+      ],
+      "lifecycle": [
+        {
+          "AbortIncompleteMultipartUpload": {
+            "DaysAfterInitiation": 1
+          },
+          "filtered": true,
+          "status": "Enabled"
+        },
+        {
+          "NoncurrentVersionTransitions": [
+            {
+              "NoncurrentDays": 90,
+              "StorageClass": "GLACIER"
+            }
+          ],
+          "filtered": true,
+          "status": "Enabled"
+        }
+      ],
+      "name": "dataops-v1-emaildocumentsbucket-1dbv70hrd4al",
+      "noncurrent": {
+        "bytes": 10851226,
+        "complete": true,
+        "pages": 1,
+        "versions": 41
+      },
+      "notifications": {
+        "eventbridge": false
+      },
+      "public_access_block": {
+        "BlockPublicAcls": true,
+        "BlockPublicPolicy": true,
+        "IgnorePublicAcls": true,
+        "RestrictPublicBuckets": true
+      },
+      "region": "eu-west-1",
+      "versioning": "Enabled"
+    },
+    {
+      "cors": [],
+      "encryption": [
+        {
+          "bucket_key_enabled": true,
+          "sse": "aws:kms"
+        }
+      ],
+      "lifecycle": [
+        {
+          "NoncurrentVersionExpiration": {
+            "NoncurrentDays": 365
+          },
+          "filtered": true,
+          "status": "Enabled"
+        }
+      ],
+      "name": "dataops-v1-sponsorcommunicationprivatearchivebucke-mf45dn0no2ho",
+      "noncurrent": {
+        "bytes": 0,
+        "complete": true,
+        "pages": 1,
+        "versions": 0
+      },
+      "notifications": {
+        "eventbridge": false
+      },
+      "public_access_block": {
+        "BlockPublicAcls": true,
+        "BlockPublicPolicy": true,
+        "IgnorePublicAcls": true,
+        "RestrictPublicBuckets": true
+      },
+      "region": "eu-west-1",
+      "versioning": "Enabled"
+    },
+    {
+      "cors": [
+        {
+          "allowed_header_count": 1,
+          "exposed_header_count": 0,
+          "max_age_seconds": 3600,
+          "methods": [
+            "PUT"
+          ],
+          "origin_count": 1,
+          "wildcard_origin": false
+        }
+      ],
+      "encryption": [
+        {
+          "bucket_key_enabled": false,
+          "sse": "AES256"
+        }
+      ],
+      "lifecycle": [
+        {
+          "AbortIncompleteMultipartUpload": {
+            "DaysAfterInitiation": 1
+          },
+          "filtered": true,
+          "status": "Enabled"
+        },
+        {
+          "NoncurrentVersionTransitions": [
+            {
+              "NoncurrentDays": 90,
+              "StorageClass": "GLACIER"
+            }
+          ],
+          "filtered": true,
+          "status": "Enabled"
+        }
+      ],
+      "name": "dataops-v1-taskfilesbucket-r1aa5zd9bdgg",
+      "noncurrent": {
+        "bytes": 86946864,
+        "complete": true,
+        "pages": 2,
+        "versions": 27
+      },
+      "notifications": {
+        "eventbridge": false
+      },
+      "public_access_block": {
+        "BlockPublicAcls": true,
+        "BlockPublicPolicy": true,
+        "IgnorePublicAcls": true,
+        "RestrictPublicBuckets": true
+      },
+      "region": "eu-west-1",
+      "versioning": "Enabled"
+    },
+    {
+      "cors": [],
+      "encryption": [
+        {
+          "bucket_key_enabled": false,
+          "sse": "AES256"
+        }
+      ],
+      "lifecycle": [],
+      "name": "dtc-prod-data-backup-817685572750-eu-west-1",
+      "noncurrent": {
+        "bytes": 0,
+        "complete": true,
+        "pages": 0,
+        "versions": 0
+      },
+      "notifications": {
+        "eventbridge": false
+      },
+      "public_access_block": {
+        "BlockPublicAcls": true,
+        "BlockPublicPolicy": true,
+        "IgnorePublicAcls": true,
+        "RestrictPublicBuckets": true
+      },
+      "region": "eu-west-1",
+      "versioning": "Unversioned"
+    },
+    {
+      "cors": [],
+      "encryption": [
+        {
+          "bucket_key_enabled": false,
+          "sse": "AES256"
+        }
+      ],
+      "lifecycle": [
+        {
+          "Expiration": {
+            "Days": 30
+          },
+          "filtered": true,
+          "status": "Enabled"
+        },
+        {
+          "AbortIncompleteMultipartUpload": {
+            "DaysAfterInitiation": 7
+          },
+          "filtered": true,
+          "status": "Enabled"
+        }
+      ],
+      "name": "openscan-uploads-817685572750-eu-west-1",
+      "noncurrent": {
+        "bytes": 0,
+        "complete": true,
+        "pages": 0,
+        "versions": 0
+      },
+      "notifications": {
+        "eventbridge": false
+      },
+      "public_access_block": {
+        "BlockPublicAcls": true,
+        "BlockPublicPolicy": true,
+        "IgnorePublicAcls": true,
+        "RestrictPublicBuckets": true
+      },
+      "region": "eu-west-1",
+      "versioning": "Unversioned"
+    },
+    {
+      "cors": [],
+      "encryption": [
+        {
+          "bucket_key_enabled": true,
+          "sse": "AES256"
+        }
+      ],
+      "lifecycle": [
+        {
+          "AbortIncompleteMultipartUpload": {
+            "DaysAfterInitiation": 7
+          },
+          "filtered": true,
+          "status": "Enabled"
+        }
+      ],
+      "name": "personal-finance-documents-817685572750",
+      "noncurrent": {
+        "bytes": 0,
+        "complete": true,
+        "pages": 1,
+        "versions": 0
+      },
+      "notifications": {
+        "eventbridge": false
+      },
+      "public_access_block": {
+        "BlockPublicAcls": true,
+        "BlockPublicPolicy": true,
+        "IgnorePublicAcls": true,
+        "RestrictPublicBuckets": true
+      },
+      "region": "eu-west-1",
+      "versioning": "Enabled"
+    },
+    {
+      "cors": [],
+      "encryption": [
+        {
+          "bucket_key_enabled": false,
+          "sse": "AES256"
+        }
+      ],
+      "lifecycle": [],
+      "name": "pocketshell-sync-deploy-817685572750-eu-west-1",
+      "noncurrent": {
+        "bytes": 0,
+        "complete": true,
+        "pages": 0,
+        "versions": 0
+      },
+      "notifications": {
+        "eventbridge": false
+      },
+      "public_access_block": {
+        "BlockPublicAcls": true,
+        "BlockPublicPolicy": true,
+        "IgnorePublicAcls": true,
+        "RestrictPublicBuckets": true
+      },
+      "region": "eu-west-1",
+      "versioning": "Unversioned"
+    },
+    {
+      "cors": [],
+      "encryption": [
+        {
+          "bucket_key_enabled": false,
+          "sse": "AES256"
+        }
+      ],
+      "lifecycle": [],
+      "name": "pocketshell-web-deploy-817685572750-eu-west-1",
+      "noncurrent": {
+        "bytes": 0,
+        "complete": true,
+        "pages": 0,
+        "versions": 0
+      },
+      "notifications": {
+        "eventbridge": false
+      },
+      "public_access_block": {
+        "BlockPublicAcls": true,
+        "BlockPublicPolicy": true,
+        "IgnorePublicAcls": true,
+        "RestrictPublicBuckets": true
+      },
+      "region": "eu-west-1",
+      "versioning": "Unversioned"
+    },
+    {
+      "cors": [],
+      "encryption": [
+        {
+          "bucket_key_enabled": true,
+          "sse": "AES256"
+        }
+      ],
+      "lifecycle": [
+        {
+          "NoncurrentVersionExpiration": {
+            "NoncurrentDays": 90
+          },
+          "filtered": true,
+          "status": "Enabled"
+        },
+        {
+          "AbortIncompleteMultipartUpload": {
+            "DaysAfterInitiation": 7
+          },
+          "filtered": true,
+          "status": "Enabled"
+        }
+      ],
+      "name": "pocketshell-web-site-817685572750-eu-west-1",
+      "noncurrent": {
+        "bytes": 115604956,
+        "complete": true,
+        "pages": 4,
+        "versions": 1737
+      },
+      "notifications": {
+        "eventbridge": false
+      },
+      "public_access_block": {
+        "BlockPublicAcls": true,
+        "BlockPublicPolicy": true,
+        "IgnorePublicAcls": true,
+        "RestrictPublicBuckets": true
+      },
+      "region": "eu-west-1",
+      "versioning": "Enabled"
+    },
+    {
+      "cors": [],
+      "encryption": [
+        {
+          "bucket_key_enabled": false,
+          "sse": "AES256"
+        }
+      ],
+      "lifecycle": [
+        {
+          "Expiration": {
+            "Days": 60
+          },
+          "filtered": true,
+          "status": "Enabled"
+        }
+      ],
+      "name": "relay-sandbox-817685572750-eu-west-1-inbound-mail",
+      "noncurrent": {
+        "bytes": 0,
+        "complete": true,
+        "pages": 0,
+        "versions": 0
+      },
+      "notifications": {
+        "eventbridge": false,
+        "queue": [
+          {
+            "events": [
+              "s3:ObjectCreated:*"
+            ],
+            "filtered": true
+          }
+        ]
+      },
+      "public_access_block": {
+        "BlockPublicAcls": true,
+        "BlockPublicPolicy": true,
+        "IgnorePublicAcls": true,
+        "RestrictPublicBuckets": true
+      },
+      "region": "eu-west-1",
+      "versioning": "Unversioned"
+    },
+    {
+      "cors": [],
+      "encryption": [
+        {
+          "bucket_key_enabled": false,
+          "sse": "AES256"
+        }
+      ],
+      "lifecycle": [
+        {
+          "AbortIncompleteMultipartUpload": {
+            "DaysAfterInitiation": 1
+          },
+          "Expiration": {
+            "Days": 60
+          },
+          "filtered": true,
+          "status": "Enabled"
+        }
+      ],
+      "name": "sandbox-screenshots-817685572750-eu-west-1",
+      "noncurrent": {
+        "bytes": 0,
+        "complete": true,
+        "pages": 0,
+        "versions": 0
+      },
+      "notifications": {
+        "eventbridge": false
+      },
+      "public_access_block": {
+        "BlockPublicAcls": true,
+        "BlockPublicPolicy": true,
+        "IgnorePublicAcls": true,
+        "RestrictPublicBuckets": true
+      },
+      "region": "eu-west-1",
+      "versioning": "Unversioned"
+    },
+    {
+      "cors": [],
+      "encryption": [
+        {
+          "bucket_key_enabled": false,
+          "sse": "AES256"
+        }
+      ],
+      "lifecycle": [],
+      "name": "scanlet-test-data-817685572750",
+      "noncurrent": {
+        "bytes": 0,
+        "complete": true,
+        "pages": 0,
+        "versions": 0
+      },
+      "notifications": {
+        "eventbridge": false
+      },
+      "public_access_block": {
+        "BlockPublicAcls": true,
+        "BlockPublicPolicy": true,
+        "IgnorePublicAcls": true,
+        "RestrictPublicBuckets": true
+      },
+      "region": "eu-west-1",
+      "versioning": "Unversioned"
+    },
+    {
+      "cors": [
+        {
+          "allowed_header_count": 1,
+          "exposed_header_count": 0,
+          "max_age_seconds": 300,
+          "methods": [
+            "GET",
+            "PUT",
+            "HEAD"
+          ],
+          "origin_count": 1,
+          "wildcard_origin": false
+        }
+      ],
+      "encryption": [
+        {
+          "bucket_key_enabled": false,
+          "sse": "AES256"
+        }
+      ],
+      "lifecycle": [
+        {
+          "AbortIncompleteMultipartUpload": {
+            "DaysAfterInitiation": 1
+          },
+          "Expiration": {
+            "Days": 15
+          },
+          "filtered": true,
+          "status": "Enabled"
+        }
+      ],
+      "name": "snaptask-files-mm5dpg5a3lhz",
+      "noncurrent": {
+        "bytes": 0,
+        "complete": true,
+        "pages": 0,
+        "versions": 0
+      },
+      "notifications": {
+        "eventbridge": false
+      },
+      "public_access_block": {
+        "BlockPublicAcls": true,
+        "BlockPublicPolicy": true,
+        "IgnorePublicAcls": true,
+        "RestrictPublicBuckets": true
+      },
+      "region": "eu-west-1",
+      "versioning": "Unversioned"
+    },
+    {
+      "cors": [],
+      "encryption": [
+        {
+          "bucket_key_enabled": false,
+          "sse": "AES256"
+        }
+      ],
+      "lifecycle": [],
+      "name": "solo-ai-berlin-deploy-817685572750-eu-west-1",
+      "noncurrent": {
+        "bytes": 0,
+        "complete": true,
+        "pages": 0,
+        "versions": 0
+      },
+      "notifications": {
+        "eventbridge": false
+      },
+      "public_access_block": {
+        "BlockPublicAcls": true,
+        "BlockPublicPolicy": true,
+        "IgnorePublicAcls": true,
+        "RestrictPublicBuckets": true
+      },
+      "region": "eu-west-1",
+      "versioning": "Unversioned"
+    }
+  ],
+  "finished_utc": "2026-12-29T12:25:55+00:00",
+  "started_utc": "2026-12-29T12:24:12+00:00",
+  "version_page_limit": 30
+}
