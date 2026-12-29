@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Scheduled health monitor + auto-recovery for self-hosted GitHub Actions
-# runners on contabo-ci, contabo-obs and Hetzner (RMTHZ).
+# runners on contabo-ci and contabo-obs.
 #
 # Runs on HETZNER (RMTHZ) as a user cron job every 5 minutes (see
 # install-gha-runner-monitor.sh). Never runs on contabo-ci so a dead
@@ -13,7 +13,7 @@
 #      instances used on contabo-ci) on each host. Any inactive/failed runner
 #      triggers a loud FAIL alert and (when AUTO_RECOVER=1, default)
 #      automatic `systemctl start <unit>`.
-#   3. Root disk usage on contabo-ci and Hetzner: FAIL when used > 85%
+#   3. Root disk usage on the runner hosts: FAIL when used > 85%
 #      (DISK_MAX_USED_PCT, default 85, i.e. < 15% free); RECOVERED only at
 #      <= DISK_RECOVER_USED_PCT (default 80) — hysteresis.
 #   4. GitHub API repo-level runner status via `gh api`: every discovered
@@ -56,7 +56,8 @@ LOCK_FILE="${LOCK_FILE:-$HOME/.local/state/gha-runner-monitor.lock}"
 # RUNNER_CONTABO_HOST (legacy, single host) still overrides contabo-ci.
 RUNNER_SSH_TARGETS="${RUNNER_SSH_TARGETS:-contabo-ci=contabo-ci contabo-obs=alexey@62.171.137.73}"
 RUNNER_CONTABO_HOST="${RUNNER_CONTABO_HOST:-}"
-RUNNER_HOSTS="${RUNNER_HOSTS:-hetzner contabo-ci contabo-obs}"
+# RMTHZ is no longer a runner host. Its disk has a dedicated monitor.
+RUNNER_HOSTS="${RUNNER_HOSTS:-contabo-ci contabo-obs}"
 # Space-separated runner roots; each <root>/*/.runner is one registered runner.
 RUNNER_BASE_DIR="${RUNNER_BASE_DIR:-/home/gha-runner/runners /home/ciagent/runners}"
 # Unit globs that count as runner services. Template instances (ci-runner@x)
