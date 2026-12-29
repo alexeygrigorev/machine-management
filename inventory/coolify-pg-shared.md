@@ -54,3 +54,18 @@ Read-only Fable follow-up (2026-11-11): PG17 `dtc-postgres` still has only
 snapshot had no application client connection. This establishes current contents
 and observed activity, but does not establish ownership or authorize retirement.
 The PostgreSQL 16 shared/Relay primaries remain the active application stores.
+
+## dataqna (created 2026-12-29, AWS exit Track 0)
+
+Database `dataqna` with roles `dataqna_owner` (no login), `dataqna_migrate` and `dataqna_app`,
+created by `scripts/provision-app-db.sh`. Password files: `~/.secrets/pg-shared-dataqna-{migrate,app}.pw`.
+It is in `PG_SHARED_DBS` for the nightly dump and in `EXPECT_DBS` of the contabo-b healthcheck.
+Restore proof 2026-12-29: 5,000 probe rows dumped, copied to the Storagebox, restored in a throwaway
+PG 16.15 container with an identical content digest.
+
+- `app.backup_canary` keeps the dump above the job's 1,024-byte minimum while the database is empty
+  (an empty one is 796 bytes and would fail the nightly run). Drop it once real data is loaded.
+- Not in the weekly restore drill yet: add it to `contingency/weekly-fast-pg-raise.sh` with its key
+  tables after the import.
+- Not in the native Coolify schedule, same as `biz_metrics`. That schedule still lists the dropped
+  `cmp` database.
