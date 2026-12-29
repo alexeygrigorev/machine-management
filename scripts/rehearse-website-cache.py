@@ -111,6 +111,7 @@ def run(root, server, upstream, adapted):
         port = sock.getsockname()[1]
     config = (CANARY / "cache.conf").read_text()
     for before, after in (
+        ("include /etc/nginx/cache-version/namespace.conf;", "default v1;"),
         ("listen 8080 default_server;", f"listen 127.0.0.1:{port} default_server;"),
         ("listen 8080;", f"listen 127.0.0.1:{port};"),
         ("http://origin:8080", f"http://127.0.0.1:{upstream}"),

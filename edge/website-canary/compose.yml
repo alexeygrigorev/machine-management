@@ -29,14 +29,58 @@ services:
       ERRORLOG: /dev/null
     volumes:
       - ./waf.conf:/etc/modsecurity.d/owasp-crs/rules/REQUEST-900-EXCLUSION-RULES-BEFORE-CRS.conf:ro
-    networks: [coolify, inspection]
+    networks: [inspection]
     healthcheck:
       interval: 5s
       timeout: 3s
       retries: 10
       start_period: 5s
     labels:
-      agent.session: 3ffc36a4
+      agent.session: 366a833c
+      traefik.enable: "false"
+
+  import-waf:
+    <<: *runtime
+    mem_limit: 384m
+    image: ghcr.io/coreruleset/modsecurity-crs@sha256:b30b113eb1a37c16055b200c0a8f107c2698ecca1c8fc9b249516db39b4c67e8
+    environment:
+      MODSEC_REQ_BODY_NOFILES_LIMIT: "8388608"
+      MODSEC_REQ_BODY_LIMIT: "8388608"
+      BACKEND: http://cache:8080
+      PORT: "8080"
+      NGINX_WORKER_PROCESSES: "1"
+      NGINX_X_FORWARDED_PROTO: https
+      ALLOWED_METHODS: GET HEAD POST OPTIONS DELETE PUT PATCH
+      PROXY_TIMEOUT: 6s
+      MODSEC_RULE_ENGINE: "On"
+      MODSEC_AUDIT_ENGINE: "Off"
+      ACCESSLOG: /dev/null
+      ERRORLOG: /dev/null
+    volumes:
+      - ./waf.conf:/etc/modsecurity.d/owasp-crs/rules/REQUEST-900-EXCLUSION-RULES-BEFORE-CRS.conf:ro
+    networks: [inspection]
+    healthcheck:
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 5s
+    labels:
+      agent.session: 366a833c
+      traefik.enable: "false"
+
+  ingress:
+    <<: *runtime
+    image: nginx@sha256:83cc137be6094da4a311e2882a048eb15d463ff06250f4c05dd611d27468bdce
+    networks: [coolify, inspection]
+    volumes:
+      - ./ingress.conf:/etc/nginx/nginx.conf:ro
+    depends_on:
+      waf:
+        condition: service_healthy
+      import-waf:
+        condition: service_healthy
+    labels:
+      agent.session: 366a833c
       traefik.enable: "true"
       traefik.docker.network: coolify
       traefik.http.services.website-edge-canary.loadbalancer.server.port: "8080"
@@ -84,9 +128,10 @@ services:
     <<: *runtime
     image: nginx@sha256:83cc137be6094da4a311e2882a048eb15d463ff06250f4c05dd611d27468bdce
     labels:
-      agent.session: 3ffc36a4
+      agent.session: 366a833c
       traefik.enable: "false"
     volumes:
+      - ./cache-version:/etc/nginx/cache-version:ro
       - ./cache.conf:/etc/nginx/nginx.conf:ro
     tmpfs:
       - /var/cache/nginx:size=80m,mode=1777
@@ -96,7 +141,7 @@ services:
     <<: *runtime
     image: nginx@sha256:83cc137be6094da4a311e2882a048eb15d463ff06250f4c05dd611d27468bdce
     labels:
-      agent.session: 3ffc36a4
+      agent.session: 366a833c
       traefik.enable: "false"
     volumes:
       - ./origin.conf:/etc/nginx/nginx.conf:ro

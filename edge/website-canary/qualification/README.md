@@ -1,8 +1,30 @@
 # Website canary review · 29 December 2026
 
-**Staging only.** The public canary serves an isolated snapshot. Only its cache and WAF configs changed on contabo-c. Local and deployed SHA-256 values matched for cache.conf (`55fc7a86f8c1fe9c0ec32ef20ba47022077d289b3e658424d45317f262ccd026`) and waf.conf (`151df110119318e22a9a51f1a213f6d1e65a345890074e567a477560c49324c0`). To undo these changes, restore both files from 4173b43 and recreate only the canary cache and WAF services. Repeat the HTTPS suite.
+**Staging only.** The public canary serves an isolated snapshot. The 20:22 UTC deployment changed only the website-edge-canary project on contabo-c. The deployed Compose, ingress, origin, cache and purge operator hashes matched the working tree. Shared Traefik, production routing and AWS were untouched.
 
-## Load and isolation
+## Follow-up qualification on 29 December
+
+- **Body limits.** [13 verified TLS cases](../body-test/README.md) passed. The exact JSON POST went through dedicated CRS inspection, including a 72-item import and exactly 8 MiB. One extra byte returned 413. The WAF marker returned 403. Ordinary requests retained the lower caps. This confirms transport to a synthetic 204 origin. Gzip, application authorization and dense 8 MiB imports still need private application checks.
+- **Purge.** The [operator](../purge-test/README.md) exercised a warm stale fixture, changed the origin, rotated the key namespace, observed MISS then HIT and repeated with the original content under a third version. A separate operator purge moved both public names to the same fresh version. The operator warms the sslip.io fixture itself. The dtcdev.click fixture missed then hit. Production deploy and content-sync automation still need their own hook and rollback drill.
+- **Forwarding.** Only ingress joins the shared network. The cache and both WAFs have no published ports. The ingress resolves coolify-proxy on startup and trusts only its final appended client address. After CRS, the cache rebuilds one client address, HTTPS scheme, port 443 and the selected host from controlled inputs. The no-store origin probe compared values without reflecting them. Real and forged-header controls passed. A wrong expected IP returned 409, a direct untrusted peer 403 and an unknown host 421. Recheck the proxy IP and reload ingress on any proxy replacement, before its old IP can be reused. Docker IP trust depends on network ownership. Production needs a stable authenticated peer boundary, the [origin rollover](ROLLOVER.md) and end-to-end application checks.
+- **Admission before WAF.** Traefik returned four 429s in a 12-request burst and recovered. The shared import budget admitted one request per second and one concurrent upload. A second upload after 1.5 seconds returned 429 while the first was held open. The ordinary GET, original upload and later import succeeded. The ingress also caps total traffic at 40 requests/s with burst 24 and 32 concurrent requests. Those aggregate ceilings were configured and syntax-checked, not saturated. All 11 public route comparisons passed.
+- **Upstream coverage remains open.** [Contabo documents default filtering](https://help.contabo.com/en/support/solutions/articles/103000269957-does-my-server-come-with-a-ddos-protection-/). The canary resolves directly to contabo-c. Host limits cannot protect a saturated upstream link or exhausted TLS listener. No flood test was run. Require provider evidence of network coverage, incident escalation and capacity for this endpoint, plus Developer review of residual HTTP flood risk or a qualified upstream proxy before switching.
+
+Run the following sequentially from the repository root on a public IPv4 host without source NAT. Allow two seconds between runs. The peer check runs on the canary host.
+
+```sh
+python3 -B edge/website-canary/body-test/check.py --run website-edge-canary.dtcdev.click
+python3 -B edge/website-canary/qualification/forwarding.py
+python3 -B edge/website-canary/qualification/concurrency.py
+ssh contabo-c 'sudo -n python3 -B -' < edge/website-canary/qualification/peer.py
+ssh contabo-c 'cd /opt/website-edge-canary && sudo -n python3 -B purge-test/purge.py rehearse'
+```
+
+For staging rollback stop only the canary ingress and import-waf, restore the canary Compose, origin and cache configs from 4160285, then recreate the original three canary services. Keep the namespace directory for a forward redeploy and rotate after activation. Repeat the HTTPS suite. Never restart shared Traefik as part of this rollback.
+
+The follow-up DNS withdrawal drill again passed stale, private 503 and recovery checks. A load run overlapped that deliberate outage and saw a 503. Repeating separately after recovery gave 300/300 HTTP 200 over 60 seconds at 5 requests/s, 240 HIT and 60 BYPASS, p50 39.22 ms, p95 40.45 ms, p99 42.11 ms and maximum 157.48 ms.
+
+## Earlier load and isolation baseline
 
 CloudWatch Requests for E1VNMGFFIXBOXX through 12:44 UTC averaged 4.25 requests/s over 24 hours. Across 1,440 one-minute buckets p95 was 7.03 and peak was 11.23. Across 1,008 ten-minute buckets over seven days peak was 17.93. These aggregates do not measure bursts.
 
@@ -27,7 +49,7 @@ ssh contabo-c 'cd /opt/website-edge-canary && sudo -n python3 -' < edge/website-
 
 - The HTTPS suite passed including TLS, redirects, bypass, expiry, enforcement before cache, fallback and three 429 responses in a 12-request burst.
 - With Docker DNS withdrawn, an expired eligible object returned STALE. A dynamic request and a cookie-bearing request returned branded 503 with no-store and Retry-After 60. Both paths recovered. The [isolated DNS drill](../dns-test/EVIDENCE.md) also tested expiry beyond the stale window and a changed IP.
-- The [CRS replay](../waf-test/README.md) reduced false positives from 4/14 to 0/14 with narrow field exclusions. All 16 negative and boundary checks retained their expected outcomes. A legitimate import above 128 KiB still fails. Review the non-file limit and 1 MiB proxy cap against the app's 8 MiB import contract before production.
+- The [CRS replay](../waf-test/README.md) reduced false positives from 4/14 to 0/14 with narrow field exclusions. All 16 negative and boundary checks retained their expected outcomes. That baseline blocked a legitimate import above 128 KiB. The follow-up above covers the dedicated path.
 - Production remains gated on [switch and rollback checks](../README.md#production-switch-and-rollback-runbook), including end-to-end identity and trusted forwarding, real traffic and purge behavior, protection upstream of Contabo and the [coordinated origin credential change](ROLLOVER.md).
 
 ## Isolated application

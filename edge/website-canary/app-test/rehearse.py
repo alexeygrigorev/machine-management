@@ -48,6 +48,7 @@ def sha256(path):
 
 
 def isolated_cache(path, config):
+    config = config.replace("include /etc/nginx/cache-version/namespace.conf;", "default v1;")
     upstream = "http://origin:8080;"
     if config.count(upstream) != 1:
         raise RuntimeError("Review private upstream substitution against cache.conf")
@@ -65,10 +66,6 @@ def isolated_cache(path, config):
         raise RuntimeError(
             "Review private viewer-context substitutions against cache.conf"
         )
-    config = config.replace(
-        "proxy_set_header Host $host;",
-        "proxy_set_header Host $host;\n            proxy_set_header X-Forwarded-Proto https;",
-    )
     path.write_text("pid /tmp/website-canary.pid;\n" + config)
 
 

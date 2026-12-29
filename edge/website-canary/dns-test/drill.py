@@ -114,6 +114,7 @@ def drill(args, tmp):
     label = f"agent.session={args.session}"
     cache_conf = tmp / "cache.conf"
     cache_conf.write_text(args.cache_config.read_text().replace(
+        "include /etc/nginx/cache-version/namespace.conf;", "default v1;").replace(
         "error_log /dev/null;", "error_log stderr;"))
     origin = (CANARY / "origin.conf").read_text().replace(
         '            return 200 "canary stale fixture',
