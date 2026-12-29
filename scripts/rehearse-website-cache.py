@@ -119,11 +119,20 @@ def run(root, server, upstream, adapted):
         if config.count(before) != 1:
             raise RuntimeError("Review updated cache configuration before replay")
         config = config.replace(before, after)
-    for line in config.splitlines():
-        if line.strip().startswith("listen ") and not line.strip().startswith(
-            f"listen 127.0.0.1:{port}"
-        ):
-            raise RuntimeError("Unexpected listener in rehearsal configuration")
+    if config.count("/var/cache/nginx/origin.sock") != 2:
+        raise RuntimeError("Review updated origin socket before replay")
+    config = config.replace("/var/cache/nginx/origin.sock", f"{root}/origin.sock")
+    expected = {
+        f"listen 127.0.0.1:{port} default_server;",
+        f"listen 127.0.0.1:{port};",
+        f"listen unix:{root}/origin.sock;",
+    }
+    if {
+        line.strip()
+        for line in config.splitlines()
+        if line.strip().startswith("listen ")
+    } != expected:
+        raise RuntimeError("Unexpected listener in rehearsal configuration")
     with nginx(root, config):
         errors = 0
         for path in server.samples:
