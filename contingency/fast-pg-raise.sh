@@ -20,7 +20,7 @@
 #   PGPW_FILE   (default $HOME/tmp/secrets/pg-fast-raise-t1037u.pw; generated if missing)
 #   DUMPS_DIR   (default $HOME/tmp/pg-fast-raise-t1037u/dumps; storagebox copies staged here)
 #   JOBS        (default 4, passed as pg_restore -j)
-#   DBS         (default "aisl website biz_metrics dataqna relay relay_dev umami")
+#   DBS         (default "aisl website biz_metrics dataqna boulder_plan solo_ai_berlin relay relay_dev umami")
 #   SEQUENTIAL  (default 0; when 1, restore DBs one by one and record per-DB
 #                wall seconds in $LOGDIR/per-db-times.txt — the weekly
 #                stored-backup drill needs per-DB timings)
@@ -43,7 +43,7 @@ PGUSER="${PGUSER:-drill_admin}"
 PGPW_FILE="${PGPW_FILE:-$HOME/tmp/secrets/pg-fast-raise-t1037u.pw}"
 DUMPS_DIR="${DUMPS_DIR:-$HOME/tmp/pg-fast-raise-t1037u/dumps}"
 JOBS="${JOBS:-4}"
-DBS="${DBS:-aisl website biz_metrics dataqna relay relay_dev umami}"
+DBS="${DBS:-aisl website biz_metrics dataqna boulder_plan solo_ai_berlin relay relay_dev umami}"
 SEQUENTIAL="${SEQUENTIAL:-0}"
 PGDATA_DIR="${PGDATA_DIR:-}"
 DROP_AFTER_CENSUS="${DROP_AFTER_CENSUS:-0}"

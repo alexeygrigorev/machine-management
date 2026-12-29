@@ -80,7 +80,7 @@ stage_dump pg-shared aisl
 # website: the live DB is pg-website on contabo-c (HHMMSS stamp, date subdirs).
 # A fresh dump of the copy left in pg-shared must NOT satisfy the drill.
 stage_dump pg-shared website; stage_dump pg-shared biz_metrics
-stage_dump pg-shared dataqna
+stage_dump pg-shared dataqna; stage_dump pg-shared boulder_plan; stage_dump pg-shared solo_ai_berlin
 mkdir -p "$MIRROR/pg-website/website/2026/12/24"
 WEBSITE_FIX="website-pg-website-$(TZ=Europe/Berlin date '+%Y%m%dT%H%M%S%z').dump.gz"
 printf 'fake-dump pg-website website\n' | gzip -c >"$MIRROR/pg-website/website/2026/12/24/$WEBSITE_FIX"
@@ -179,7 +179,7 @@ set -e
 grep -q 'RESULT=pass' "$T/push-stub-ran" 2>/dev/null && ok "metrics push called with RESULT=pass" || bad "push stub missing/not pass"
 grep -q 'done result=pass' "$T/run1.log" && ok "log ends with done result=pass" || bad "no success line in run log"
 grep -q 'SKIP' "$T/run1.log" && bad "uncontended run logged SKIP" || ok "no SKIP in successful run"
-for _db in aisl website biz_metrics dataqna relay relay_dev umami; do
+for _db in aisl website biz_metrics dataqna boulder_plan solo_ai_berlin relay relay_dev umami; do
   grep -q "DB ${_db}:" "$T/run1.log" && ok "drill reported on ${_db}" || bad "no drill line for ${_db}"
 done
 grep -q "DB cmp:" "$T/run1.log" && bad "drill unexpectedly checked dropped cmp DB" || ok "dropped cmp DB is ignored despite stale mirror artifact"

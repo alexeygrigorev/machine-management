@@ -80,4 +80,4 @@ dumps taken 13:21 UTC.
   lower it by hand after provisioning another app on this instance.
 - `app.backup_canary` keeps the dumps above the 1,024-byte minimum. The source tables were empty, so
   keep it until real data exists.
-- Not in the weekly restore drill yet: add key tables once the schemas exist.
+- In the weekly restore drill since 2026-12-29. First restores from the Storagebox copy matched the source.
