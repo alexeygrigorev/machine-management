@@ -9,7 +9,7 @@ import unittest
 from unittest.mock import patch
 
 from rehearse import (
-    CANDIDATE_NS, CheckError, Record, new_view, parse, rehearse, run,
+    CANDIDATE_NS, CheckError, Record, aws, new_view, parse, rehearse, run,
     targets, validate_ds_absence,
 )
 from remote import BOOTSTRAP, SWAP_CHECK, archive, decode, encode, run_remote
@@ -35,6 +35,21 @@ def demo():
 
 
 class SandboxTest(unittest.TestCase):
+    def test_refuse_dns_writes_and_unscoped_reads_before_cli(self):
+        with patch("rehearse.subprocess.run") as command:
+            for args in (
+                ("route53", "change-resource-record-sets", "--hosted-zone-id", "Z05963572WVWFHDQZH5NE"),
+                ("route53", "delete-hosted-zone", "--id", "Z05963572WVWFHDQZH5NE"),
+                ("route53", "get-hosted-zone", "--id", "ZOTHER"),
+                ("route53", "get-hosted-zone", "--id", "Z05963572WVWFHDQZH5NE", "--debug"),
+            ):
+                with self.assertRaisesRegex(CheckError, "read-only"):
+                    aws(*args)
+            command.assert_not_called()
+            command.return_value = subprocess.CompletedProcess([], 0, stdout=b"{}")
+            aws("route53", "list-resource-record-sets", "--hosted-zone-id", "Z05963572WVWFHDQZH5NE")
+            command.assert_called_once()
+
     def test_baseline_does_not_change_and_private_rollback_passes(self):
         copies, negatives = demo()
         candidate = new_view(copies)

@@ -34,7 +34,19 @@ def expect(path, status, cache=None, method="GET", headers=None, body=None, host
     return result
 
 
+def check_zone_host():
+    host = "website-edge-canary.dtcdev.click"
+    _, headers, _ = expect("/about?section=test", 301, host=host, https=False)
+    assert headers["location"] == f"https://{host}/about?section=test"
+    _, headers, body = expect("/", 200, host=host)
+    assert b"Read-only DataTalks.Club edge canary" in body
+    assert "noindex" in headers["x-robots-tag"]
+    expect("/", 200, "HIT", host=host)
+    expect("/", 403, headers={"X-Canary-WAF-Probe": "block"}, host=host)
+
+
 def main():
+    check_zone_host()
     _, headers, _ = expect("/about?section=test", 301, https=False)
     assert headers["location"] == f"https://{HOST}/about?section=test"
     _, headers, _ = expect("/about?section=test", 301, host=WWW)

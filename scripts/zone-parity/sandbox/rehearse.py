@@ -61,6 +61,18 @@ def no_swap():
 
 
 def aws(*args):
+    # This rehearsal only reads the three pinned public zones. Never reconcile
+    # a snapshot back to Route 53, even if a live record changes mid-run.
+    if args != ("sts", "get-caller-identity") and not (
+        len(args) == 4 and args[0] == "route53"
+        and (args[1], args[2]) in {
+            ("get-hosted-zone", "--id"),
+            ("get-dnssec", "--hosted-zone-id"),
+            ("list-resource-record-sets", "--hosted-zone-id"),
+        }
+        and args[3] in ZONES.values()
+    ):
+        raise CheckError("Outside read-only sandbox DNS inventory")
     result = subprocess.run(
         ["aws", "--output", "json", *args], capture_output=True, timeout=90,
         env={**os.environ, "AWS_PAGER": ""},

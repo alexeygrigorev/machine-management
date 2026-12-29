@@ -2,6 +2,12 @@
 
 The rehearsal reads the delegated Route 53 zones for `aisl.click`, `pocketshell.io` and shared `dtcdev.click` using the default AWS caller. It checks account `817685572750` before inventory, pins all three hosted-zone IDs and rejects a private or unexpectedly changed source. It stages the full public data privately on ephemeral IPv4 loopback UDP and TCP listeners. A private parent emits NS referrals to the baseline, candidate and restored authority sets. The rollback test restores the original NS and SOA, rechecks every record, and exercises the candidate view again to account for clients holding its referral. Live provider and parent records are read again at the end. [Run evidence](EVIDENCE.md)
 
+## Shared zone protection
+
+The AWS wrapper permits only STS caller identity and hosted zone, record list and DNSSEC reads for the three pinned IDs. Its tests reject change batches and zone deletes before launching the CLI. This is a tool-level safeguard. Other AWS clients still need their own controls. Never restore a complete rehearsal snapshot over a live zone. On drift discard the sample and repeat inventory.
+
+Track 3 owns the Hub switch. Preserve the Hub origin, current aliases and test names. Require an immediate live read before the switch, an owner-scoped change batch that checks expected prior records, and authoritative readback after propagation. Hold delegation through the agreed observation period of at least seven days and coordinate with Track 3 before moving it.
+
 ## Replay
 
 Run from the repository root with Linux, Python 3.11+, `uv`, AWS CLI, BIND `delv` and access to authoritative DNS. The default BIND DNS transport is `1.1.1.1`; `--validating-resolver` accepts an alternative that returns DNSSEC material. BIND validates the DS denial using its root trust anchor. The script separately checks the actual TLD authorities for the live referral and signed denial and verifies DNSKEY NODATA on the child. If a parent DS or child signing appears, the unsigned rehearsal fails. A signed migration requires its own planned sequence.

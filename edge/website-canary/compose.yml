@@ -47,7 +47,12 @@ services:
       traefik.http.routers.website-edge-canary.tls.domains[0].main: website-edge-canary.161.97.85.10.sslip.io
       traefik.http.routers.website-edge-canary.tls.domains[0].sans: www.website-edge-canary.161.97.85.10.sslip.io
       traefik.http.routers.website-edge-canary.middlewares: website-edge-canary-headers,website-edge-canary-rate
-      traefik.http.routers.website-edge-canary-http.rule: Host(`website-edge-canary.161.97.85.10.sslip.io`) || Host(`www.website-edge-canary.161.97.85.10.sslip.io`)
+      traefik.http.routers.website-edge-canary-dtc.rule: Host(`website-edge-canary.dtcdev.click`)
+      traefik.http.routers.website-edge-canary-dtc.entrypoints: https
+      traefik.http.routers.website-edge-canary-dtc.service: website-edge-canary
+      traefik.http.routers.website-edge-canary-dtc.tls.certresolver: letsencrypt
+      traefik.http.routers.website-edge-canary-dtc.middlewares: website-edge-canary-headers,website-edge-canary-rate
+      traefik.http.routers.website-edge-canary-http.rule: Host(`website-edge-canary.161.97.85.10.sslip.io`) || Host(`www.website-edge-canary.161.97.85.10.sslip.io`) || Host(`website-edge-canary.dtcdev.click`)
       traefik.http.routers.website-edge-canary-http.entrypoints: http
       traefik.http.routers.website-edge-canary-http.service: noop@internal
       traefik.http.routers.website-edge-canary-http.middlewares: website-edge-canary-headers,website-edge-canary-https
