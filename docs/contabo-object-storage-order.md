@@ -1,5 +1,7 @@
 # Contabo Object Storage order specification
 
+> **CLOSED, 29 December 2026. Do not order.** Alexey decided that S3 stays. This document is kept as a record only.
+
 29 December 2026 · AWS sandbox account `817685572750` · Proposal for Developer approval
 
 ## Order decision
