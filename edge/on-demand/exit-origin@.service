@@ -1,0 +1,14 @@
+[Unit]
+Description=Run the demand-driven %i origin
+After=docker.service
+Requires=docker.service
+StopWhenUnneeded=yes
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+EnvironmentFile=/run/exit-wake/%i.env
+ExecStart=/bin/bash /run/exit-wake/launch %i
+ExecStopPost=/bin/bash /run/exit-wake/stop %i
+TimeoutStartSec=20s
+TimeoutStopSec=15s

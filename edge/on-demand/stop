@@ -1,0 +1,6 @@
+#!/bin/bash
+set -eu
+name="exit-wake-$1"
+if docker inspect --format '{{index .Config.Labels "exit.origin"}} {{index .Config.Labels "agent.session"}}' "$name" 2>/dev/null | grep -Fxq "$1 $SESSION"; then
+  docker stop --timeout 8 "$name"
+fi

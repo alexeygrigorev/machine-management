@@ -1,0 +1,14 @@
+[Unit]
+Description=Forward active connections to %i
+Requires=exit-origin@%i.service
+After=exit-origin@%i.service
+
+[Service]
+EnvironmentFile=/run/exit-wake/%i.env
+ExecStart=/usr/lib/systemd/systemd-socket-proxyd --exit-idle-time=${IDLE} --connections-max=128 127.0.0.1:${PORT}
+DynamicUser=yes
+ProtectSystem=strict
+ProtectHome=yes
+NoNewPrivileges=yes
+PrivateTmp=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX

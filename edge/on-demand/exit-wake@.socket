@@ -1,0 +1,7 @@
+[Unit]
+Description=Queue incoming traffic for %i until the origin is ready
+
+[Socket]
+Accept=no
+Backlog=128
+NoDelay=true

@@ -1,6 +1,6 @@
 # AISL Click test edge
 
-AISL Click stays on AWS under the December cost rule ($0.64 gross). This rehearsal demonstrates origin switching on a test hostname only. Leave the production apex and its AWS resources intact. Only the two test hostnames below were added on 29 December 2026.
+AISL Click is the first [on-demand staging candidate](../on-demand/). This rehearsal demonstrates origin switching on a test hostname only. Leave the production apex and its AWS resources intact. The separate cold-start test uses aisl-wake.dtcdev.click.
 
 | Name | Role |
 | --- | --- |

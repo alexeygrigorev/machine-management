@@ -1,0 +1,19 @@
+http:
+  routers:
+    exit-wake-aisl:
+      rule: Host(`aisl-wake.dtcdev.click`) && ClientIP(`135.181.114.209/32`)
+      entryPoints: [https]
+      tls:
+        certResolver: letsencrypt
+      service: exit-wake-aisl
+  services:
+    exit-wake-aisl:
+      loadBalancer:
+        serversTransport: exit-wake-aisl
+        servers:
+          - url: http://10.0.1.1:19191
+  serversTransports:
+    exit-wake-aisl:
+      forwardingTimeouts:
+        idleConnTimeout: 2s
+        responseHeaderTimeout: 20s
