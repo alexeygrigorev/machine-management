@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """Stage and compare the two main-account public zones using in-memory records."""
 import argparse
-from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass, field
