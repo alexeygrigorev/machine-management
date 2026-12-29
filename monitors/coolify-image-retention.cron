@@ -1,0 +1,5 @@
+# Daily retention of digest-pinned deploy images (contabo-b).
+# Install: copy coolify-image-retention.sh to /usr/local/sbin (root, 755) and
+# this file to /etc/cron.d/coolify-image-retention.
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+17 5 * * * root nice -n 19 ionice -c3 /usr/local/sbin/coolify-image-retention.sh --apply 2>&1 | logger -t image-retention
