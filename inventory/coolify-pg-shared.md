@@ -65,7 +65,19 @@ PG 16.15 container with an identical content digest.
 
 - `app.backup_canary` keeps the dump above the job's 1,024-byte minimum while the database is empty
   (an empty one is 796 bytes and would fail the nightly run). Drop it once real data is loaded.
-- Not in the weekly restore drill yet: add it to `contingency/weekly-fast-pg-raise.sh` with its key
-  tables after the import.
+- In the weekly restore drill since 2026-12-29 (`dataqna.items`, `dataqna.writer`).
+- `dataqna_app` is limited to 20 connections: the instance allows 100 and serves live AISL.
 - Not in the native Coolify schedule, same as `biz_metrics`. That schedule still lists the dropped
   `cmp` database.
+
+## boulder_plan and solo_ai_berlin (created 2026-12-29, AWS exit Track 0)
+
+Same layout as `dataqna`: roles `<db>_owner` (no login), `<db>_migrate`, `<db>_app`, password files
+`~/.secrets/pg-shared-<db>-{migrate,app}.pw`. Both are in `PG_SHARED_DBS` and `EXPECT_DBS`, first
+dumps taken 13:21 UTC.
+
+- App roles are limited to 10 connections each. `provision-app-db.sh` sets 60, which is too high here:
+  lower it by hand after provisioning another app on this instance.
+- `app.backup_canary` keeps the dumps above the 1,024-byte minimum. The source tables were empty, so
+  keep it until real data exists.
+- Not in the weekly restore drill yet: add key tables once the schemas exist.
