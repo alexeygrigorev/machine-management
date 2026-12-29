@@ -235,3 +235,22 @@ the post-drill check. The last manual base was taken at 12:19:16 UTC.
 - Retention and the 12 GiB staging reserve bound normal local use. An
   extended receiver outage with continued writes can still fill contabo-b
   because unacknowledged WAL is retained.
+
+## Alert delivery test, 29 December 12:49 UTC
+
+The installed `pg-backbone-healthcheck` ran on both hosts under cron's
+environment with a stub in place of the backup program and a separate state
+directory, so real alert state was untouched. Each host sent one FAIL and one
+RECOVERED through Relay; a second FAIL was suppressed as designed. The stub
+simulates the failure result: detection itself is covered by the unit tests.
+
+| Hop | Result |
+| --- | --- |
+| Relay and SES | 4 of 4 delivered within 2 s |
+| `dev@dtcdev.click` intake to Dapier `dev-mailbox` | 4 of 4 completed, class `routine_alert` |
+| Hub on-call ingest | 4 of 4 HTTP 202 |
+| On-call inbox on RMTHZ | 4 of 4 saved. FAIL alerts took 35 s and 204 s from sending; the first poll failed on two items and one was saved twice |
+
+A `routine_alert` goes to the on-call and orchestrator inboxes only. It does
+not wake Developer or email Alexey. The path depends on the production Dapier
+workflow, so repeat this test after the Dapier cutover.
