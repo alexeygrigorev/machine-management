@@ -295,12 +295,12 @@ def run(zones, replicas, apply):
         ready &= not (extra or invalid_ttl)
         plans.append((zone, path, desired, minimum, missing, metadata, settings))
 
+    for zone, _, _, _, _, metadata, settings in plans:
+        guard(zone, metadata, settings)
     if not apply:
         return int(not ready or any(plan[4] for plan in plans))
     if not ready:
         raise CheckError("Cloudflare import requires resolving record or TTL differences before adding data")
-    for zone, _, _, _, _, metadata, settings in plans:
-        guard(zone, metadata, settings)
 
     for zone, path, desired, minimum, _, _, _ in plans:
         # Repeat the safety gates and diff before creating any records in this zone.

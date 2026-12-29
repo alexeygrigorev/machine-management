@@ -162,14 +162,20 @@ class CloudflareTest(unittest.TestCase):
             api.request.side_effect = request
             api.records.side_effect = lambda path: iter(rows[path])
             metadata_by_name[zones[1].name]["status"] = "active"
-            with self.assertRaises(CheckError):
-                run(zones, replicas, apply=True)
+            for apply in (False, True):
+                with self.assertRaisesRegex(CheckError, "pending full zone"):
+                    run(zones, replicas, apply=apply)
             self.assertFalse(any(rows.values()))
             metadata_by_name[zones[1].name]["status"] = "pending"
             self.assertEqual(run(zones, replicas, apply=False), 1)
             self.assertFalse(any(rows.values()))
             self.assertEqual(run(zones, replicas, apply=True), 0)
             self.assertEqual(run(zones, replicas, apply=True), 0)
+            # Even a perfect record match must fail if the zone is now active.
+            self.assertEqual(run(zones, replicas, apply=False), 0)
+            metadata_by_name[zones[1].name]["status"] = "active"
+            with self.assertRaisesRegex(CheckError, "pending full zone"):
+                run(zones, replicas, apply=False)
             self.assertEqual([len(r) for r in rows.values()], [8, 8])
             self.assertNotIn("validation.example.net", output.getvalue())
 
