@@ -19,7 +19,7 @@ jobs:
         with:
           python-version: "3.12"
       - name: Install Python test dependencies
-        run: python -m pip install --disable-pip-version-check pytest pyyaml boto3
+        run: python -m pip install --disable-pip-version-check pytest pyyaml boto3 dnspython==2.8.0
       - name: Install shell test dependencies
         run: sudo apt-get update && sudo apt-get install --no-install-recommends --yes ripgrep
       - name: Run Python tests
