@@ -6,11 +6,19 @@ Run from the machine-management repository root on the Hetzner Docker host.
 python3 edge/website-canary/app-test/rehearse.py --session <Hub-session-ID>
 ```
 
+To exercise the optional private gzip adapter, run:
+
+```sh
+python3 edge/website-canary/app-test/rehearse.py --session <Hub-session-ID> --normalize
+```
+
+Append `--fetch-dependencies` if the lockfile's dependencies are missing from the local uv cache. That flag allows downloads during setup, before the isolated app starts.
+
 The runner reads the current DTC website GitHub `main` SHA and unpacks only tracked files into a unique `/dev/shm` directory. The sibling `../cf-invalidation/website` checkout is an optional read-only Git object cache. Pass `--source-cache` to use another, or let the runner fetch the exact commit into its temporary directory. It installs the upstream lockfile from the local uv cache in offline mode.
 
 Prerequisites are a local Docker daemon, Python 3, uv with the upstream Python and its dependencies already cached, passwordless sudo for entering the private network namespace, and Bubblewrap. Preload the CRS image pinned in the adjacent `compose.yml` and the PostgreSQL 16.15 Alpine and Nginx images named in the runner. The runner reports missing images without pulling them. Check available memory, `/dev/shm`, and Docker storage before running on a shared host.
 
-The database container creates a Docker `none` network namespace and keeps PostgreSQL data in tmpfs. The WAF and cache share that namespace, and the runner checks that it has only loopback and no routes. Django and the HTTP driver also run there, with Bubblewrap restricting filesystem access to system runtime files, the interpreter, test scripts and scratch space. There are no published ports or shared service networks. The runner mounts the sibling `waf.conf` and generates a temporary overlay of the sibling `cache.conf`. The overlay changes the listener and origin to private loopback, fixes the upstream scheme to HTTPS for Django, and forwards viewer credentials so the actual app can enforce CSRF and session rules on cache bypass. The tests use the apex Host header solely to exercise the app's public cache policy and connect only to loopback with redirects disabled.
+The database container creates a Docker `none` network namespace and keeps PostgreSQL data in tmpfs. The ingress, ordinary WAF, dedicated import WAF and cache share that namespace, and the runner checks that it has only loopback and no routes. Django and the HTTP driver also run there, with Bubblewrap restricting filesystem access to system runtime files, the interpreter, test scripts and scratch space. There are no published ports or shared service networks. The runner mounts the sibling `waf.conf`, reads both WAF service settings from `compose.yml`, and generates temporary loopback overlays of `ingress.conf` and `cache.conf`. The ingress retains the exact import path, JSON media-type gate, rate and concurrency limits, and 8 MiB boundary. With `--normalize`, only that import upstream goes through the sibling adapter, which forwards decoded JSON to the dedicated CRS instance. The overlay changes the listener and origin to private loopback, fixes the upstream scheme to HTTPS for Django, and forwards viewer credentials so the actual app can enforce CSRF and session rules on cache bypass. The tests use the apex Host header solely to exercise the app's public cache policy and connect only to loopback with redirects disabled.
 
 The runner sends generated fixture credentials through standard input. It applies the real PostgreSQL migrations and collects real static assets. Mail is local or suppressed, media is local, and the signed webhook creates a durable intent for a deferred handler. There is no job worker. Named test containers have the supplied session label and use Docker auto-removal. Cleanup also stops the private processes and deletes the temporary tree on success, assertion failure, or interruption.
 
@@ -36,3 +44,28 @@ Website GitHub main was `7975a352eb3a4266c84c91d63d6323d8e089dcb0`. The rehearsa
 | Mixed smoke | 100 requests at 5 requests/s over 20 seconds, 0 errors, 60 HIT and 40 BYPASS, p95 106.9 ms. |
 
 The full run exited successfully. The three session-labeled containers and the run's temporary directory were removed. The shared CRS image remained available for the integration owner's independent replay.
+
+## Authenticated facets import replay
+
+The run uses a synthetic staff principal with `courses.change_project` and an expiring credential scoped to `courses.project_facets.import`. It submits to the exact slashless import URI through the private ingress and the dedicated pinned CRS instance. An isolated direct-to-Django control compares the application's compressed input handling with the edge. The database checks that rejected requests create no facets and successful requests store the canonical `bigquery` warehouse fact.
+
+Tested on website GitHub main `7975a352eb3a4266c84c91d63d6323d8e089dcb0`. Base ingress SHA-256 `f2395f20ccea6caea26598068c4acb4eaaa64535f7f14d1b603a46ef6784f92f`, cache SHA-256 `2b111ca1ee6d636dda3d6ce64739eff85c36ac3fe212cffb7669ea9ef3cdb54f`, WAF SHA-256 `151df110119318e22a9a51f1a213f6d1e65a345890074e567a477560c49324c0`.
+
+| Fixture | Raw edge policy |
+| --- | --- |
+| Valid 368-byte identity JSON without credentials | Django 401. |
+| Authenticated gzip, 220 bytes on the wire and 368 bytes expanded | CRS 400 before the cache. Django direct returned 200 and created one repository's facets. |
+| Dense authenticated identity JSON, exactly 2,097,152 bytes with 100 records | 200 BYPASS, 100 created and 0 rejected. All 100 canonical warehouse facts persisted. |
+| Authenticated identity JSON at 2,097,153 and 8,388,608 bytes | 413 BYPASS from Django's global wire cap for both. |
+| Authenticated identity JSON at 8,388,609 bytes | Ingress 413 before the cache. |
+| Gzip replay of the dense 100-item batch, 8,028 bytes on the wire | CRS 400. The dedicated WAF probe returned 403. |
+| Authenticated gzip, 7,428 bytes on the wire and 2,097,153 bytes expanded | Django direct returned 200 and persisted its fixture. This request is below the app's wire cap. |
+| Authenticated gzip, 28,789 bytes on the wire and 8,388,609 bytes expanded | Raw CRS returned 400. Django direct returned 413 at the parser's decompressed-body cap. |
+
+The first adapter rehearsal forwarded oversized identity requests. One independent replay got 503 for 8,388,608 bytes instead of 413. The reason for that intermittent response is unconfirmed. The revised private adapter enforces the application’s 2 MiB wire limit before forwarding. The raw path is unchanged.
+
+With `--normalize`, gzip reached CRS as JSON. The 220-byte compressed import returned 200 BYPASS and created the fixture's facets. The 8,028-byte compressed replay of the 100-item batch returned 200 BYPASS with 100 unchanged and zero rejected. The same replay with the WAF fixture header returned 403.
+
+The [private adapter](../import-adapter/README.md) turns expanded bytes into wire bytes for Django. A 7,428-byte gzip body expanding to 2,097,153 bytes therefore returned Django 413 BYPASS through the adapter, even though Django accepted the same compressed body directly. The adapter returned 413 before the cache for the 8,388,609-byte expansion. The database verified the successful fixture writes and absence of facets after the denials in both modes.
+
+Independent replay on 29 December 2026 confirmed the revised adapter returned 413 before the cache for both 2,097,153 and 8,388,608 bytes of identity JSON. No rejected case wrote facets. The raw and revised runs each completed the 100-request mixed smoke with zero errors, 60 HIT and 40 BYPASS. The respective p95 values were 29.7 and 32.6 ms. Both runs removed all temporary containers and scratch directories.

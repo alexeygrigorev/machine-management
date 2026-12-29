@@ -14,7 +14,8 @@ import django
 import requests
 from fixtures import EVENT_SLUG, MEMBER, OPERATOR, SPEAKER
 
-EDGE = "http://127.0.0.1:8080"
+EDGE = "http://127.0.0.1:8083"
+DJANGO = "http://127.0.0.1:8000"
 ORIGIN = "https://datatalks.club"
 SETTINGS = "/accounts/settings/"
 LOGIN = "/accounts/login/"
@@ -28,11 +29,15 @@ class Browser:
         self.session = requests.Session()
         self.session.trust_env = False
 
-    def request(self, method, path, *, headers=None, **kwargs):
+    def request(self, method, path, *, headers=None, direct=False, **kwargs):
         # TLS is represented by the fixed proxy scheme inside the no-egress
         # namespace. Replay only this browser's first-party cookies, including
         # Secure cookies that requests would withhold from a loopback HTTP URL.
         merged = {"Host": "datatalks.club", "User-Agent": "DTC app rehearsal"}
+        if direct:
+            merged["X-Forwarded-Proto"] = "https"
+        else:
+            merged["X-Forwarded-For"] = "192.0.2.10"
         if self.session.cookies:
             merged["Cookie"] = "; ".join(
                 f"{cookie.name}={cookie.value}" for cookie in self.session.cookies
@@ -42,7 +47,7 @@ class Browser:
         merged.update(headers or {})
         return self.session.request(
             method,
-            EDGE + path,
+            (DJANGO if direct else EDGE) + path,
             headers=merged,
             allow_redirects=False,
             timeout=8,
@@ -360,4 +365,7 @@ if __name__ == "__main__":
     member = member_checks(anonymous, public_home)
     upload_checks(member)
     webhook_checks()
+    from facets import check_facets
+
+    check_facets(Browser(), expect)
     mixed_load(member)

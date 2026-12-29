@@ -48,7 +48,9 @@ def sha256(path):
 
 
 def isolated_cache(path, config):
-    config = config.replace("include /etc/nginx/cache-version/namespace.conf;", "default v1;")
+    config = config.replace(
+        "include /etc/nginx/cache-version/namespace.conf;", "default v1;"
+    )
     upstream = "http://origin:8080;"
     if config.count(upstream) != 1:
         raise RuntimeError("Review private upstream substitution against cache.conf")
@@ -67,6 +69,27 @@ def isolated_cache(path, config):
             "Review private viewer-context substitutions against cache.conf"
         )
     path.write_text("pid /tmp/website-canary.pid;\n" + config)
+
+
+def isolated_ingress(path, import_port):
+    source = (CANARY / "ingress.conf").read_bytes()
+    config = source.decode()
+    substitutions = {
+        "listen 8080": "listen 127.0.0.1:8083",
+        "set_real_ip_from coolify-proxy;": "set_real_ip_from 127.0.0.1;",
+        "server_name website-edge-canary.dtcdev.click": "server_name datatalks.club website-edge-canary.dtcdev.click",
+        "default waf;": "default 127.0.0.1:8080;",
+        "1 import-waf;": f"1 127.0.0.1:{import_port};",
+        "http://$inspection:8080$request_uri": "http://$inspection$request_uri",
+    }
+    for old, new in substitutions.items():
+        if old not in config:
+            raise RuntimeError(
+                "Review private bridge substitutions against ingress.conf"
+            )
+        config = config.replace(old, new)
+    path.write_text("pid /tmp/website-canary-ingress.pid;\n" + config)
+    print(f"ingress.conf SHA-256 {hashlib.sha256(source).hexdigest()}", flush=True)
 
 
 def checked_source(destination, reference):
@@ -107,17 +130,38 @@ def main():
         default=CANARY.parents[2] / "cf-invalidation/website",
         help="Optional local Git object cache, accessed read-only",
     )
+    parser.add_argument(
+        "--fetch-dependencies",
+        action="store_true",
+        help="Populate the local uv cache before starting the isolated app",
+    )
+    parser.add_argument(
+        "--normalize", action="store_true", help="Enable the private gzip adapter"
+    )
     args = parser.parse_args()
+    adapter = CANARY / "import-adapter"
+    if args.normalize and not (adapter / "normalize.py").is_file():
+        parser.error("--normalize requires the sibling private import adapter")
+
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,80}", args.session):
         parser.error("Provide a valid Hub session ID")
     if os.getuid() == 0:
         parser.error("Run as a regular user with local Docker access and sudo nsenter")
     run("sudo", "-n", "true")
-    waf = re.search(
-        r"image: (ghcr\.io/coreruleset/modsecurity-crs@sha256:[a-f0-9]{64})",
-        (CANARY / "compose.yml").read_text(),
-    ).group(1)
-    for image in (POSTGRES, CACHE, waf):
+    compose = json.loads(
+        output(
+            *DOCKER,
+            "compose",
+            "-f",
+            CANARY / "compose.yml",
+            "config",
+            "--format",
+            "json",
+        )
+    )["services"]
+    waf_specs = (compose["waf"], compose["import-waf"])
+    waf = waf_specs[0]["image"]
+    for image in {POSTGRES, CACHE, *(service["image"] for service in waf_specs)}:
         run(
             *DOCKER,
             "image",
@@ -134,7 +178,7 @@ def main():
         run(
             "uv",
             "sync",
-            "--offline",
+            *(() if args.fetch_dependencies else ("--offline",)),
             "--frozen",
             "--no-dev",
             "--no-install-project",
@@ -148,6 +192,8 @@ def main():
         cache_source = (CANARY / "cache.conf").read_bytes()
         cache_conf = scratch / "cache.conf"
         isolated_cache(cache_conf, cache_source.decode())
+        ingress_conf = scratch / "ingress.conf"
+        isolated_ingress(ingress_conf, 8084 if args.normalize else 8082)
         waf_conf = scratch / "waf.conf"
         waf_conf.write_bytes((CANARY / "waf.conf").read_bytes())
         print(
@@ -160,8 +206,7 @@ def main():
 
         suffix = secrets.token_hex(6)
         names = []
-        app = None
-        log = None
+        processes = []
 
         def container(role, image, *options):
             name = f"dtc-app-test-{suffix}-{role}"
@@ -253,6 +298,7 @@ def main():
                 "--ro-bind",
                 HERE,
                 HERE,
+                *(("--ro-bind", adapter, adapter) if args.normalize else ()),
                 "--bind",
                 scratch,
                 scratch,
@@ -265,7 +311,9 @@ def main():
                 f"TMPDIR={scratch}",
                 "PATH=/usr/bin:/bin",
                 "PYTHONDONTWRITEBYTECODE=1",
-                f"PYTHONPATH={HERE}:{source}",
+                f"PYTHONPATH={HERE}:{source}"
+                + (f":{adapter}" if args.normalize else ""),
+                f"REHEARSAL_NORMALIZE={int(args.normalize)}",
                 "DJANGO_SETTINGS_MODULE=rehearsal_settings",
                 f"REHEARSAL_ROOT={scratch}",
                 "DTC_ENVIRONMENT=production",
@@ -331,54 +379,46 @@ def main():
                 "--tmpfs",
                 "/var/cache/nginx:size=80m,mode=1777",
             )
+            for role, port, spec in zip(
+                ("waf", "import-waf"), (8080, 8082), waf_specs, strict=True
+            ):
+                environment = {
+                    **spec["environment"],
+                    "BACKEND": "http://127.0.0.1:8081",
+                    "PORT": str(port),
+                    "SSL_PORT": str(8443 + port - 8080),
+                    "RESOLVERS": "127.0.0.1",
+                }
+                options = [
+                    opt
+                    for key, value in environment.items()
+                    for opt in ("-e", f"{key}={value}")
+                ]
+                container(
+                    role,
+                    spec["image"],
+                    *namespace,
+                    "--memory",
+                    str(spec["mem_limit"]),
+                    "--mount",
+                    f"type=bind,src={waf_conf},dst=/etc/modsecurity.d/owasp-crs/rules/REQUEST-900-EXCLUSION-RULES-BEFORE-CRS.conf,readonly",
+                    *options,
+                )
             container(
-                "waf",
-                waf,
+                "ingress",
+                CACHE,
                 *namespace,
                 "--memory",
-                "256m",
+                "192m",
                 "--mount",
-                f"type=bind,src={waf_conf},dst=/etc/modsecurity.d/owasp-crs/rules/REQUEST-900-EXCLUSION-RULES-BEFORE-CRS.conf,readonly",
-                "-e",
-                "BACKEND=http://127.0.0.1:8081",
-                "-e",
-                "PORT=8080",
-                "-e",
-                "RESOLVERS=127.0.0.1",
-                "-e",
-                "NGINX_WORKER_PROCESSES=1",
-                "-e",
-                "NGINX_X_FORWARDED_PROTO=https",
-                "-e",
-                "ALLOWED_METHODS=GET HEAD POST OPTIONS DELETE PUT PATCH",
-                "-e",
-                "PROXY_TIMEOUT=6s",
-                "-e",
-                "MODSEC_RULE_ENGINE=On",
-                "-e",
-                "MODSEC_AUDIT_ENGINE=Off",
-                "-e",
-                "ACCESSLOG=/dev/null",
-                "-e",
-                "ERRORLOG=/dev/null",
+                f"type=bind,src={ingress_conf},dst=/etc/nginx/nginx.conf,readonly",
             )
 
             def proxy_listening():
-                sockets = output(
-                    *timeout_prefix,
-                    "ss",
-                    "-Hln",
-                    "sport",
-                    "=",
-                    ":8080",
-                    "or",
-                    "sport",
-                    "=",
-                    ":8081",
-                )
-                return ":8080 " in sockets and ":8081 " in sockets
+                sockets = output(*timeout_prefix, "ss", "-Htln")
+                return all(f":{port} " in sockets for port in (8080, 8081, 8082, 8083))
 
-            until(proxy_listening, "private CRS and cache listeners")
+            until(proxy_listening, "private ingress, CRS and cache listeners")
             print(
                 "Applying upstream migrations and collecting static assets", flush=True
             )
@@ -416,34 +456,42 @@ def main():
                 text=True,
             )
 
-            # Use a private, bounded log and never print application request logs.
-            log = (scratch / "app.log").open("w+")
-            app = subprocess.Popen(
-                [
-                    *map(str, private),
-                    "-m",
-                    "gunicorn",
-                    "website.wsgi:application",
-                    "--bind",
-                    "127.0.0.1:8000",
-                    "--workers",
-                    "1",
-                    "--threads",
-                    "2",
-                    "--timeout",
-                    "15",
-                    "--config",
-                    "python:rehearsal_gunicorn",
-                ],
-                cwd=source,
-                stdin=subprocess.PIPE,
-                stdout=log,
-                stderr=log,
-                start_new_session=True,
-                text=True,
-            )
-            app.stdin.write(credentials)
-            app.stdin.close()
+            def gunicorn(module, port, stdin):
+                process = subprocess.Popen(
+                    [
+                        *map(str, private),
+                        "-m",
+                        "gunicorn",
+                        module,
+                        "--bind",
+                        f"127.0.0.1:{port}",
+                        "--workers",
+                        "1",
+                        "--threads",
+                        "2",
+                        "--timeout",
+                        "15",
+                        "--config",
+                        "python:rehearsal_gunicorn",
+                    ],
+                    cwd=source,
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    start_new_session=True,
+                    text=True,
+                )
+                processes.append(process)
+                process.stdin.write(stdin)
+                process.stdin.close()
+
+            gunicorn("website.wsgi:application", 8000, credentials)
+            if args.normalize:
+                gunicorn("normalize:application", 8084, "{}")
+                until(
+                    lambda: ":8084 " in output(*timeout_prefix, "ss", "-Htln"),
+                    "private gzip adapter",
+                )
             run(*private, HERE / "verify.py", cwd=source, input=credentials, text=True)
             run(
                 *private,
@@ -454,15 +502,14 @@ def main():
                 text=True,
             )
         finally:
-            if app is not None and app.poll() is None:
-                app.terminate()
-                try:
-                    app.wait(timeout=12)
-                except subprocess.TimeoutExpired:
-                    app.kill()
-                    app.wait()
-            if log is not None:
-                log.close()
+            for process in reversed(processes):
+                if process.poll() is None:
+                    process.terminate()
+                    try:
+                        process.wait(timeout=12)
+                    except subprocess.TimeoutExpired:
+                        process.kill()
+                        process.wait()
             for name in reversed(names):
                 succeeds(*DOCKER, "container", "kill", name)
             for name in reversed(names):
