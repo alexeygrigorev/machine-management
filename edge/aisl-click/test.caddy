@@ -1,0 +1,12 @@
+
+# AISL Click non-production parity host
+http://aisl-click-edge.dtcdev.click {
+    @read method GET HEAD
+    redir @read https://aisl-click-edge.dtcdev.click{http.request.orig_uri} 301
+    respond 403
+}
+https://aisl-click-edge.dtcdev.click {
+    reverse_proxy https://aisl-click-canary.dtcdev.click {
+        header_up Host aisl-click-canary.dtcdev.click
+    }
+}

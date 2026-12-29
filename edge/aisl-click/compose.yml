@@ -1,0 +1,24 @@
+services:
+  redirector:
+    image: ghcr.io/alexeygrigorev/aisl-click@sha256:397ffbe3dcd1b207bd41160ce65e5e50d6bc8a593e35c99d6bdbb524c14cfe5f
+    platform: linux/amd64
+    restart: unless-stopped
+    expose:
+      - "8080"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    mem_limit: 64m
+    cpus: 0.25
+    pids_limit: 32
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/healthz"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+      start_period: 5s
+    logging:
+      driver: local
+      options:
+        max-size: "5m"
+        max-file: "2"
