@@ -1,0 +1,4 @@
+services:
+  origin:
+    volumes:
+      - ./live-origin.conf.example:/etc/nginx/nginx.conf:ro

@@ -1,0 +1,107 @@
+name: website-edge-canary
+
+x-runtime: &runtime
+  restart: unless-stopped
+  mem_limit: 192m
+  cpus: 0.75
+  pids_limit: 96
+  security_opt: [no-new-privileges:true]
+  logging:
+    driver: local
+    options:
+      max-size: "5m"
+      max-file: "2"
+
+services:
+  waf:
+    <<: *runtime
+    image: ghcr.io/coreruleset/modsecurity-crs@sha256:b30b113eb1a37c16055b200c0a8f107c2698ecca1c8fc9b249516db39b4c67e8
+    environment:
+      BACKEND: http://cache:8080
+      PORT: "8080"
+      NGINX_WORKER_PROCESSES: "1"
+      NGINX_X_FORWARDED_PROTO: https
+      ALLOWED_METHODS: GET HEAD POST OPTIONS DELETE PUT PATCH
+      PROXY_TIMEOUT: 6s
+      MODSEC_RULE_ENGINE: "On"
+      MODSEC_AUDIT_ENGINE: "Off"
+      ACCESSLOG: /dev/null
+      ERRORLOG: /dev/null
+    volumes:
+      - ./waf.conf:/etc/modsecurity.d/owasp-crs/rules/REQUEST-900-EXCLUSION-RULES-BEFORE-CRS.conf:ro
+    networks: [coolify, inspection]
+    healthcheck:
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 5s
+    labels:
+      agent.session: 3ffc36a4
+      traefik.enable: "true"
+      traefik.docker.network: coolify
+      traefik.http.services.website-edge-canary.loadbalancer.server.port: "8080"
+      traefik.http.routers.website-edge-canary.rule: Host(`website-edge-canary.161.97.85.10.sslip.io`)
+      traefik.http.routers.website-edge-canary.entrypoints: https
+      traefik.http.routers.website-edge-canary.service: website-edge-canary
+      traefik.http.routers.website-edge-canary.tls.certresolver: letsencrypt
+      traefik.http.routers.website-edge-canary.tls.domains[0].main: website-edge-canary.161.97.85.10.sslip.io
+      traefik.http.routers.website-edge-canary.tls.domains[0].sans: www.website-edge-canary.161.97.85.10.sslip.io
+      traefik.http.routers.website-edge-canary.middlewares: website-edge-canary-headers,website-edge-canary-rate
+      traefik.http.routers.website-edge-canary-http.rule: Host(`website-edge-canary.161.97.85.10.sslip.io`) || Host(`www.website-edge-canary.161.97.85.10.sslip.io`)
+      traefik.http.routers.website-edge-canary-http.entrypoints: http
+      traefik.http.routers.website-edge-canary-http.service: noop@internal
+      traefik.http.routers.website-edge-canary-http.middlewares: website-edge-canary-headers,website-edge-canary-https
+      traefik.http.middlewares.website-edge-canary-https.redirectscheme.scheme: https
+      traefik.http.middlewares.website-edge-canary-https.redirectscheme.permanent: "true"
+      traefik.http.routers.website-edge-canary-www.rule: Host(`www.website-edge-canary.161.97.85.10.sslip.io`)
+      traefik.http.routers.website-edge-canary-www.entrypoints: https
+      traefik.http.routers.website-edge-canary-www.tls: "true"
+      traefik.http.routers.website-edge-canary-www.service: website-edge-canary
+      traefik.http.routers.website-edge-canary-www.middlewares: website-edge-canary-headers,website-edge-canary-rate
+      traefik.http.middlewares.website-edge-canary-rate.ratelimit.average: "2000"
+      traefik.http.middlewares.website-edge-canary-rate.ratelimit.period: 300s
+      traefik.http.middlewares.website-edge-canary-rate.ratelimit.burst: "8"
+      traefik.http.middlewares.website-edge-canary-headers.headers.contenttypenosniff: "true"
+      traefik.http.middlewares.website-edge-canary-headers.headers.framedeny: "true"
+      traefik.http.middlewares.website-edge-canary-headers.headers.browserxssfilter: "true"
+      traefik.http.middlewares.website-edge-canary-headers.headers.referrerpolicy: strict-origin-when-cross-origin
+      traefik.http.middlewares.website-edge-canary-headers.headers.stsseconds: "31536000"
+      traefik.http.middlewares.website-edge-canary-headers.headers.stsincludesubdomains: "true"
+      traefik.http.middlewares.website-edge-canary-headers.headers.customresponseheaders.X-Robots-Tag: noindex, nofollow
+      traefik.http.middlewares.website-edge-canary-headers.headers.contentsecuritypolicy: "default-src 'none'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'"
+      traefik.http.middlewares.website-edge-canary-headers.headers.customresponseheaders.Access-Control-Allow-Headers: ""
+      traefik.http.middlewares.website-edge-canary-headers.headers.customresponseheaders.Access-Control-Allow-Origin: ""
+      traefik.http.middlewares.website-edge-canary-headers.headers.customresponseheaders.Access-Control-Allow-Methods: ""
+      traefik.http.middlewares.website-edge-canary-headers.headers.customrequestheaders.X-Origin-Verify: ""
+      traefik.http.middlewares.website-edge-canary-headers.headers.customrequestheaders.X-DTC-Cache-Partition: ""
+
+  cache:
+    <<: *runtime
+    image: nginx@sha256:83cc137be6094da4a311e2882a048eb15d463ff06250f4c05dd611d27468bdce
+    labels:
+      agent.session: 3ffc36a4
+      traefik.enable: "false"
+    volumes:
+      - ./cache.conf:/etc/nginx/nginx.conf:ro
+    tmpfs:
+      - /var/cache/nginx:size=80m,mode=1777
+    networks: [inspection, backend]
+
+  origin:
+    <<: *runtime
+    image: nginx@sha256:83cc137be6094da4a311e2882a048eb15d463ff06250f4c05dd611d27468bdce
+    labels:
+      agent.session: 3ffc36a4
+      traefik.enable: "false"
+    volumes:
+      - ./origin.conf:/etc/nginx/nginx.conf:ro
+      - ./snapshot:/srv/snapshot:ro
+    networks: [backend]
+
+networks:
+  coolify:
+    external: true
+  inspection:
+    internal: true
+  backend:
+    internal: true

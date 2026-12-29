@@ -1,0 +1,55 @@
+# Optional anonymous live-render canary. Mount as /etc/nginx/nginx.conf in
+# the origin service only after attaching a separate staging Django replica
+# as django-preview on this canary's private backend network.
+worker_processes 1;
+error_log /dev/null;
+events { worker_connections 128; }
+
+http {
+    access_log off;
+    map_hash_bucket_size 256;
+    server_tokens off;
+    resolver 127.0.0.11 valid=5s ipv6=off;
+
+    map $request_uri $public_route {
+        default 0;
+        / 1;
+        /about 1;
+        /slack 1;
+        /slack.html 1;
+        /sitemap.xml 1;
+        /sitemaps/main.xml 1;
+        /favicon.ico 1;
+        /static/core/css/design-system.37c57cb2f8b8.css 1;
+        /static/core/illustrations/delivery/home-hero-768w.dd54987c6a02.webp 1;
+        /images/_w/96/203005800bca/authors/alexeygrigorev.jpg.webp 1;
+        /podcast/s26e03-how-reliable-are-ai-agents-that-query-live-data/social/b388614601b27f59a7cc.png 1;
+    }
+
+    map "$uri:$upstream_status:$upstream_http_cache_control:$upstream_http_set_cookie:$upstream_http_x_accel_expires" $sitemap_fallback_ttl {
+        default "";
+        "/sitemap.xml:200:::" 300;
+        "/sitemaps/main.xml:200:::" 300;
+    }
+
+    server {
+        listen 8080;
+        location / {
+            if ($request_method !~ ^(GET|HEAD)$) { return 405; }
+            if ($public_route = 0) { return 404; }
+
+            set $django http://django-preview:8000;
+            proxy_pass $django$request_uri;
+            proxy_connect_timeout 2s;
+            proxy_read_timeout 4s;
+            proxy_pass_request_headers off;
+            proxy_pass_request_body off;
+            proxy_set_header Host datatalks.club;
+            proxy_set_header X-Forwarded-Proto https;
+            proxy_set_header Content-Length "";
+            proxy_redirect off;
+            proxy_pass_header X-Accel-Expires;
+            add_header X-Accel-Expires $sitemap_fallback_ttl;
+        }
+    }
+}
