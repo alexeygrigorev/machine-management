@@ -503,3 +503,122 @@ The primary on contabo-ci-2 stays `control-plane` and retains its mandatory DB d
 The final encrypted secondary metadata/SQL backup remains under
 `/var/backups/fable-secondary-coolify-20261110T171856Z.tar.gz.gpg`; Docker volumes
 are retained. Do not restore a second authoritative controller on contabo-b.
+
+## pg-backbone on contabo-b
+
+`pg-backbone` backs up `dataops` and `dapier` directly to a private contabo-b
+outbox at `/var/backups/pg-backbone`. The authoritative archive is
+`/home/alexey/storagebox/backups/pg-backbone` on Hetzner Storagebox. The two
+trees use the same format, with directories 0700 and files 0600.
+
+| Artifact | Schedule (Europe/Berlin) | Relative path |
+|---|---|---|
+| Custom-format PostgreSQL dump per DB | Daily 02:25 | `dump/<database>-<UTC stamp>/database.dump` |
+| Physical cluster and streamed WAL | Sunday 03:00 | `base/<UTC stamp>/cluster.tar.gz` |
+| WAL segments and history | Continuous archiving, per-minute ship and pull | `wal/<PostgreSQL filename>/segment.gz` |
+
+Each artifact has an adjacent `metadata.json` with its SHA-256 digest and
+creation time. Base metadata also records the start segment from
+`backup_label` and the PostgreSQL settings required by recovery. The
+custom dump TOC is checked with `pg_restore --list`.
+The physical backup uses `pg_basebackup -X stream` and verifies the SHA-256
+manifest with PG16 `pg_verifybackup`. If the host has the PG16 client package
+without `pg_waldump`, verification checks the manifest and files with
+`--no-parse-wal`. The restore drill verifies replay.
+
+PostgreSQL archives atomically into `PGDATA/wal_spool` with
+`archive_timeout=60s`. The host shipper compresses each segment, checks
+the outbox package checksum and compares the decompressed bytes with the
+spool copy before unlinking it. RMTHZ pulls the pending packages over its
+existing SSH access every minute, with separate locks for WAL, dumps, and
+base backups. It writes to the mounted Storagebox, fsyncs and hashes the
+written file, then publishes the directory atomically before acknowledging
+the same checksum to contabo-b. A retry verifies an already-published path
+again before acknowledging it. Dump and base pulls run every five minutes.
+The archive sits outside the nightly legacy mirror's file matcher and
+expiry subtrees.
+
+The separate pull uses the existing RMTHZ SSH identity and SSHFS mount.
+An SSH, checksum, or Storagebox error leaves the source package queued.
+A complete WAL poll updates both hosts' heartbeat even if there were no
+new segments. This preserves idle monitoring without generating synthetic WAL.
+The source checks PostgreSQL's pending archive status, spool, and pending
+outbox. The source also detects a missed RMTHZ heartbeat if RMTHZ is down.
+A source outage is detected by the archive-side heartbeat aging out.
+Both monitors use the shared Relay transport for deduplicated
+`dev@dtcdev.click` alerts. Thresholds are 240 seconds for an incomplete WAL
+poll or old pending WAL, 36 hours per daily dump, and eight days for the
+weekly base. The WAL freshness target is under five minutes under normal
+load and connectivity.
+
+The source alerts at a 1 GiB unacknowledged spool/outbox or below 14 GiB
+free. The backup jobs protect a 12 GiB free-space reserve during staging,
+and retention removes eligible acknowledged copies. During a sustained
+outage the retained WAL can still consume the underlying disk. Restore the
+receiver, add space, or pause incoming writes before the disk fills. Retain
+unacknowledged WAL throughout incident recovery.
+
+Local retention is two days for acknowledged artifacts and Storagebox
+retention is 30 days. WAL at or after the oldest surviving base's start
+position is retained across timelines, along with timeline history. The
+archive keeps the last base and its WAL if a prolonged outage ages all bases
+past 30 days. The source retains pending artifacts until acknowledgment.
+
+From RMTHZ, prepare the jobs, seed the archive, and enable the schedules.
+The installer uses the existing local PostgreSQL socket and root SSH
+commands on contabo-b via `sudo -n`.
+
+```bash
+./backups/pg-backbone/install.sh prepare <container>
+ssh contabo-b sudo -n /usr/local/sbin/pg-backbone-backup dump
+ssh contabo-b sudo -n /usr/local/sbin/pg-backbone-backup base
+ssh contabo-b sudo -n /usr/local/sbin/pg-backbone-backup ship
+/usr/local/sbin/pg-backbone-backup pull dump
+/usr/local/sbin/pg-backbone-backup pull base
+/usr/local/sbin/pg-backbone-backup pull wal
+./backups/pg-backbone/install.sh enable <container>
+```
+
+Look for `VERIFIED`, `OFFHOST` and health results in the
+`pg-backbone-*` journal tags on RMTHZ and contabo-b. Run
+`DRY_RUN=1 /usr/local/sbin/pg-backbone-healthcheck archive-health` to check
+the archive without sending mail. The tests are
+`backups/tests/test-pg-backbone.sh`.
+
+For logical restore, verify the recorded digest and run PG16 `pg_restore`
+against a new database from `database.dump`. Provision the application
+roles first if restoring using the original ownership. For PITR, verify and
+unpack `cluster.tar.gz` into private PGDATA, stage the verified archived WAL,
+and configure `restore_command` to decompress the matching segment into
+`%p`. Use the selected base's `metadata.json` for the six PostgreSQL
+settings below. The Coolify configuration lives outside PGDATA.
+
+```text
+max_connections = 150
+max_worker_processes = 8
+max_wal_senders = 10
+max_prepared_transactions = 0
+max_locks_per_transaction = 64
+track_commit_timestamp = off
+```
+
+These are the initial pg-backbone values. Read the actual settings for the
+selected snapshot with `jq -er '.recovery_settings | to_entries[] | "\(.key)=\(.value)"' metadata.json`
+and apply them as `postgres -c key=value` arguments or in the isolated
+target's `postgresql.conf`. The initial seed taken before this metadata
+field was added uses the values shown above.
+
+Start the isolated PG16 target with `recovery.signal` and a target time.
+Keep the source archive read-only during recovery and check the target
+reached the requested time before switching clients. The end-to-end command
+below exercises both paths with a disposable `restore_drill` database and
+isolated PG16 containers on RMTHZ. It removes the database and its role
+afterward.
+
+```bash
+./backups/pg-backbone/drill.py --label <Hub-session-id> --live <container>
+```
+
+Add `--base <archived-base-name>` to prove recovery from an existing
+scheduled-format base. The drill reads recovery settings from the archived
+metadata and creates its drill database after the chosen base.

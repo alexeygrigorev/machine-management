@@ -1,0 +1,9 @@
+# pg-backbone only. contabo-b uses Europe/Berlin local time.
+SHELL=/bin/bash
+PATH=/usr/local/sbin:/usr/sbin:/usr/bin:/bin
+MAILTO=""
+25 2 * * * root pg-backbone-backup dump 2>&1 | logger -t pg-backbone-dump
+0 3 * * 0 root pg-backbone-backup base 2>&1 | logger -t pg-backbone-base
+* * * * * root { nice -n 10 ionice -c2 -n7 pg-backbone-backup ship || pg-backbone-healthcheck source-health; } 2>&1 | logger -t pg-backbone-ship
+17 * * * * root sleep 20; pg-backbone-backup source-prune 2>&1 | logger -t pg-backbone-prune
+* * * * * root pg-backbone-healthcheck source-health 2>&1 | logger -t pg-backbone-health

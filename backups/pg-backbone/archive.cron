@@ -1,0 +1,10 @@
+# pg-backbone only. RMTHZ already owns the SSHFS mount and SSH identity.
+SHELL=/bin/bash
+PATH=/usr/local/sbin:/usr/sbin:/usr/bin:/bin
+HOME=/home/alexey
+MAILTO=""
+* * * * * alexey { pg-backbone-backup pull wal || pg-backbone-healthcheck archive-health; } 2>&1 | logger -t pg-backbone-wal-pull
+*/5 * * * * alexey pg-backbone-backup pull dump 2>&1 | logger -t pg-backbone-dump-pull
+*/5 * * * * alexey pg-backbone-backup pull base 2>&1 | logger -t pg-backbone-base-pull
+30 6 * * * alexey pg-backbone-backup archive-prune 2>&1 | logger -t pg-backbone-prune
+* * * * * alexey pg-backbone-healthcheck archive-health 2>&1 | logger -t pg-backbone-health
