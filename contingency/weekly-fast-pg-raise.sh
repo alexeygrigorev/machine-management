@@ -13,7 +13,7 @@
 #      daily-dump RPO) — stale artifact, not a passing drill.
 #   3) Restore all dumps into a throwaway Postgres (local socket, no port),
 #      ONE DB AT A TIME, recording per-DB wall seconds + total RTO.
-#   4) Per-DB sanity: schema present (public tables > 0), pg_database_size,
+#   4) Per-DB sanity: non-system tables present, pg_database_size,
 #      and count(*) of key tables compared BOTH with the previous drill
 #      (state file) AND with a live read-only count on Contabo (dumps/reads
 #      only — never restore into prod). Warn on >= DROP_WARN_PCT drop,
@@ -55,7 +55,7 @@ PORT="${PORT:-}"
 JOBS="${JOBS:-4}"
 # cmp was dropped from pg-shared on 2026-12-14 after its final archive
 # (cmp-final-20261214T070408Z.dump.gz; backups/README.md, intake e0a31656).
-DBS="${DBS:-aisl website biz_metrics relay relay_dev umami}"
+DBS="${DBS:-aisl website biz_metrics dataqna relay relay_dev umami}"
 TEARDOWN="${TEARDOWN:-1}"
 MIRROR_ROOT="${MIRROR_ROOT:-$HOME/storagebox/backups/s3/coolify/postgres}"
 S3_FALLBACK="${S3_FALLBACK:-1}"
@@ -95,7 +95,7 @@ fi
 
 stack_of() {
   case "$1" in
-    cmp|aisl|biz_metrics) echo "pg-shared" ;;
+    cmp|aisl|biz_metrics|dataqna) echo "pg-shared" ;;
     website) echo "pg-website" ;;
     relay|relay_dev) echo "pg-relay" ;;
     umami) echo "pg-umami" ;;
@@ -117,6 +117,7 @@ key_tables_of() {
     aisl) echo "email_app_emaillog analytics_useractivity" ;;
     website) echo "courses_cmphistoryclaim courses_answer" ;;
     biz_metrics) echo "metric_daily" ;;
+    dataqna) echo "dataqna.items dataqna.writer" ;;
     relay) echo "email_events contacts" ;;
     relay_dev) echo "email_events" ;;
     umami) echo "website_event session" ;;
@@ -249,7 +250,7 @@ fi
 
 # ---- live read-only counts (before the raise; prod untouched) ----
 PG_SHARED_C=""; PG_RELAY_C=""; UMAMI_C="$UMAMI_CONTAINER"
-if [[ " $DBS " == *" cmp "* || " $DBS " == *" aisl "* || " $DBS " == *" biz_metrics "* ]]; then
+if [[ " $DBS " == *" cmp "* || " $DBS " == *" aisl "* || " $DBS " == *" biz_metrics "* || " $DBS " == *" dataqna "* ]]; then
   mapfile -t _pgb < <(ssh_host "$CONTABO_B" 'sudo -n docker ps --filter label=coolify.resourceName=pg-shared --format "{{.Names}}"' || true)
   PG_SHARED_C="${_pgb[0]:-}"
 fi
@@ -269,6 +270,13 @@ if [[ " $DBS " == *" umami "* && -z "$UMAMI_C" ]]; then
   done
   [[ -n "$UMAMI_C" ]] || log "WARN: umami postgres container not found on ${UMAMI_HOST}"
 fi
+table_count_sql() {
+  local table="$1" quoted
+  # A qualified key is two SQL identifiers, while a bare key keeps the search path.
+  quoted="\"${table//\"/\"\"}\""
+  printf 'SELECT count(*) FROM %s;\n' "${quoted/./\".\"}"
+}
+
 live_count() { # $1=db $2=table -> prints count or empty
   local db="$1" table="$2" dest container pguser
   dest="$(host_of "$db")"
@@ -286,11 +294,16 @@ live_count() { # $1=db $2=table -> prints count or empty
   # NOTE: -q is load-bearing. Without it psql echoes the `SET` command tag,
   # so the output is `SET250992` and the numeric check below never matches
   # (every live count degrades to "unavailable") — seen 2026-12-11.
-  local q="SET statement_timeout='${COUNT_TIMEOUT}'; SELECT count(*) FROM \"${table}\";"
+  local q
+  q="$(table_count_sql "$table")"
   if [[ -n "$pguser" ]]; then
-    ssh_host "$dest" "sudo -n docker exec '$container' psql -q -U '$pguser' -d '$db' -tAc \"$q\"" 2>/dev/null | tr -d '[:space:]' || true
+    printf "SET statement_timeout='%s';\n%s\n" "$COUNT_TIMEOUT" "$q" |
+      ssh_host "$dest" "sudo -n docker exec -i '$container' psql -XqAt -v ON_ERROR_STOP=1 -U '$pguser' -d '$db'" 2>/dev/null |
+      tr -d '[:space:]' || true
   else
-    ssh_host "$dest" "sudo -n docker exec '$container' psql -q -d '$db' -tAc \"$q\"" 2>/dev/null | tr -d '[:space:]' || true
+    printf "SET statement_timeout='%s';\n%s\n" "$COUNT_TIMEOUT" "$q" |
+      ssh_host "$dest" "sudo -n docker exec -i '$container' psql -XqAt -v ON_ERROR_STOP=1 -d '$db'" 2>/dev/null |
+      tr -d '[:space:]' || true
   fi
 }
 for db in $DBS; do
@@ -363,7 +376,9 @@ fi
 mkdir -p "$STATE_DIR"
 PREV_FILE="$STATE_DIR/rowcounts.env"
 touch "$PREV_FILE"
-prev_lookup() { sed -n "s/^$1=//p" "$PREV_FILE" | tail -n 1; }
+count_lookup() {
+  awk -F= -v key="$1" '$1 == key { count = $2 } END { print count }' "$2"
+}
 NEW_COUNTS="$STAGE/rowcounts.new.env"
 : >"$NEW_COUNTS"
 sanity_fail=0
@@ -371,21 +386,21 @@ for db in $DBS; do
   if [[ -f "$LOGDIR/per-db-tables.txt" ]]; then
     tables="$(awk -v d="$db" '$1 == d { print $2; exit }' "$LOGDIR/per-db-tables.txt")"
   else
-    tables="$(docker exec "$CONTAINER" psql -U "${PGUSER:-drill_admin}" -d "$db" -tAc "SELECT count(*) FROM pg_tables WHERE schemaname='public';" 2>/dev/null | tr -d '[:space:]' || true)"
+    tables="$(docker exec "$CONTAINER" psql -U "${PGUSER:-drill_admin}" -d "$db" -tAc "SELECT count(*) FROM pg_tables WHERE schemaname <> 'information_schema' AND schemaname !~ '^pg_';" 2>/dev/null | tr -d '[:space:]' || true)"
   fi
   DB_TABLES["$db"]="${tables:-?}"
   if ! [[ "${tables:-}" =~ ^[0-9]+$ ]] || (( tables == 0 )); then
-    report "DB ${db}: schema check FAILED (public tables: ${tables:-unavailable}) -> FAIL"
-    alert "schema check failed for ${db}" "Restored ${db} has no public tables (got: ${tables:-unavailable})."
+    report "DB ${db}: schema check FAILED (user tables: ${tables:-unavailable}) -> FAIL"
+    alert "schema check failed for ${db}" "Restored ${db} has no user tables (got: ${tables:-unavailable})."
     sanity_fail=1
     continue
   fi
-  report "DB ${db}: public tables=${tables} size=${DB_SIZE[$db]:-?}B"
+  report "DB ${db}: user tables=${tables} size=${DB_SIZE[$db]:-?}B"
   for table in $(key_tables_of "$db"); do
     if [[ -f "$LOGDIR/per-db-counts.env" ]]; then
-      rc="$(sed -n "s/^${db}\.${table}=//p" "$LOGDIR/per-db-counts.env" | tail -n 1)"
+      rc="$(count_lookup "$db.$table" "$LOGDIR/per-db-counts.env")"
     else
-      rc="$(docker exec "$CONTAINER" psql -U "${PGUSER:-drill_admin}" -d "$db" -tAc "SELECT count(*) FROM \"${table}\";" 2>/dev/null | tr -d '[:space:]' || true)"
+      rc="$(docker exec "$CONTAINER" psql -U "${PGUSER:-drill_admin}" -d "$db" -tAc "$(table_count_sql "$table")" 2>/dev/null | tr -d '[:space:]' || true)"
     fi
     if ! [[ "$rc" =~ ^[0-9]+$ ]]; then
       report "  table ${table}: MISSING in restored DB -> FAIL"
@@ -419,7 +434,7 @@ for db in $DBS; do
       verdict="WARN"
       report "  table ${table}: restored=${rc} live=unavailable (no comparison)"
     fi
-    prev="$(prev_lookup "$db.$table")"
+    prev="$(count_lookup "$db.$table" "$PREV_FILE")"
     if [[ "$prev" =~ ^[0-9]+$ ]] && (( prev > 0 )) && [[ "$rc" =~ ^[0-9]+$ ]]; then
       prev_drop=$(( (prev - rc) * 100 / prev ))
       if (( prev_drop < 0 )); then prev_drop=0; fi
@@ -461,7 +476,9 @@ teardown_resources
 
 # literal path (no $) so the rm guard never trips; unique per-run stage
 # dirs are not used — fixed STAGE is overwritten each run instead.
-find /home/alexey/tmp -maxdepth 1 -type d -name 'pg-fast-raise-weekly*' -mtime +14 -exec rm -rf {} + 2>/dev/null || true
+if [[ "$STAGE" == /home/alexey/tmp/pg-fast-raise-weekly ]]; then
+  find /home/alexey/tmp -maxdepth 1 -type d -name 'pg-fast-raise-weekly*' -mtime +14 -exec rm -rf {} + 2>/dev/null || true
+fi
 
 log "done result=${RESULT} rto=${RTO}s"
 if [[ "$RESULT" == "pass" ]]; then exit 0; else exit 1; fi

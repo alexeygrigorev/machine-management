@@ -39,6 +39,13 @@ if [[ "$*" == *"docker ps"* ]]; then
   printf 'fake-pg-shared\nfake-pg-relay\n'
   exit 0
 fi
+if [[ "$*" == *"fake-pg-shared"* && "$*" == *"-d 'dataqna'"* ]]; then
+  sql=$(cat)
+  case "$sql" in
+    *'FROM "dataqna"."items";'|*'FROM "dataqna"."writer";') echo 42 ;;
+  esac
+  exit 0
+fi
 # live read-only counts are "unavailable" in the fixture (empty output, rc 0):
 # the drill warns but still passes — tested explicitly below.
 exit 0
@@ -73,6 +80,7 @@ stage_dump pg-shared aisl
 # website: the live DB is pg-website on contabo-c (HHMMSS stamp, date subdirs).
 # A fresh dump of the copy left in pg-shared must NOT satisfy the drill.
 stage_dump pg-shared website; stage_dump pg-shared biz_metrics
+stage_dump pg-shared dataqna
 mkdir -p "$MIRROR/pg-website/website/2026/12/24"
 WEBSITE_FIX="website-pg-website-$(TZ=Europe/Berlin date '+%Y%m%dT%H%M%S%z').dump.gz"
 printf 'fake-dump pg-website website\n' | gzip -c >"$MIRROR/pg-website/website/2026/12/24/$WEBSITE_FIX"
@@ -156,7 +164,7 @@ run_cron_cmd() { # $1 = output file; rest of RUN via bash -c
   runtime_cmd="$(printf '%s' "$RUN_UNDER_TEST" | sed "s|/home/alexey/.local/state/dr-fast-pg-raise|$FAKEHOME/.local/state/dr-fast-pg-raise|g")"
   env -i PATH="$SHIM:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
     HOME="$FAKEHOME" LOCK="$T/weekly.lock" STUB_DIR="$T" MIRROR_ROOT="$MIRROR" \
-    RAISE_SH="$RAISE_STUB" PUSH_SH="$PUSH_STUB" \
+    RAISE_SH="$RAISE_STUB" PUSH_SH="$PUSH_STUB" DATAMAILER_BIN=/bin/true \
     bash -c "$runtime_cmd" >"$out" 2>&1
 }
 
@@ -171,7 +179,7 @@ set -e
 grep -q 'RESULT=pass' "$T/push-stub-ran" 2>/dev/null && ok "metrics push called with RESULT=pass" || bad "push stub missing/not pass"
 grep -q 'done result=pass' "$T/run1.log" && ok "log ends with done result=pass" || bad "no success line in run log"
 grep -q 'SKIP' "$T/run1.log" && bad "uncontended run logged SKIP" || ok "no SKIP in successful run"
-for _db in aisl website biz_metrics relay relay_dev umami; do
+for _db in aisl website biz_metrics dataqna relay relay_dev umami; do
   grep -q "DB ${_db}:" "$T/run1.log" && ok "drill reported on ${_db}" || bad "no drill line for ${_db}"
 done
 grep -q "DB cmp:" "$T/run1.log" && bad "drill unexpectedly checked dropped cmp DB" || ok "dropped cmp DB is ignored despite stale mirror artifact"
@@ -179,6 +187,12 @@ grep -q "DB cmp:" "$T/run1.log" && bad "drill unexpectedly checked dropped cmp D
 compgen -G "$FAKEHOME/tmp/pg-fast-raise-weekly/dumps/*.dump" >/dev/null && bad "staged .dump files leaked after TEARDOWN=1" || ok "staged .dump files cleaned up on teardown"
 grep -q "DB website: backup age=0h file=${WEBSITE_FIX} " "$T/run1.log" && ok "website is restored from the pg-website dump (HHMMSS stamp parsed)" || bad "website not taken from pg-website: $(grep 'DB website' "$T/run1.log" | head -2)"
 grep -q 'live=unavailable' "$T/run1.log" && ok "unavailable live counts degrade to warnings, not failure" || bad "expected unavailable-live-count warnings"
+grep -q 'DB dataqna: backup age=0h file=dataqna-pg-shared-' "$T/run1.log" \
+  && ok "DataQnA uses the pg-shared mirror" || bad "DataQnA mirror path was not selected"
+for _table in items writer; do
+  grep -Fq "census dataqna.dataqna.${_table} restored=42 live=42" "$T/run1.log" \
+    && ok "qualified DataQnA ${_table} has a live count" || bad "DataQnA ${_table} live count missing"
+done
 
 # --- test 1b: DROP_AFTER_CENSUS=1 pre-drop census handoff ---
 CENSUS_STUB="$T/raise-census-stub.sh"
@@ -200,18 +214,23 @@ while IFS= read -r line; do
     echo "$db.$tbl=123" >>"$LOGDIR/per-db-counts.env"
   done
 done <<<"${KEY_TABLES_SPEC:-}"
+echo 'dataqna.dataqnaXitems=900' >>"$LOGDIR/per-db-counts.env"
 EOF
 chmod +x "$CENSUS_STUB"
+printf 'dataqna.dataqna.items=130\ndataqna.dataqnaXitems=900\n' >>"$FAKEHOME/.local/state/dr-fast-pg-raise/rowcounts.env"
 env -i PATH="$SHIM:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
   HOME="$FAKEHOME" LOCK="$T/weekly.lock" STUB_DIR="$T" MIRROR_ROOT="$MIRROR" \
-  RAISE_SH="$CENSUS_STUB" PUSH_SH="$PUSH_STUB" \
+  RAISE_SH="$CENSUS_STUB" PUSH_SH="$PUSH_STUB" DATAMAILER_BIN=/bin/true \
   bash -c "$(printf '%s' "$RUN_UNDER_TEST" | sed "s|/home/alexey/.local/state/dr-fast-pg-raise|$FAKEHOME/.local/state/dr-fast-pg-raise|g")" >"$T/run1b.log" 2>&1
-grep -q 'DB relay: public tables=7 size=98765B' "$T/run1b.log" \
-  && ok "pre-drop census sizes and public table counts consumed" \
+grep -q 'DB relay: user tables=7 size=98765B' "$T/run1b.log" \
+  && ok "pre-drop census sizes and user table counts consumed" \
   || bad "pre-drop census sizes/tables not consumed (log: $(tail -10 "$T/run1b.log" | tr '\n' '|'))"
 grep -q 'census relay.email_events restored=123' "$T/run1b.log" \
   && ok "pre-drop census row counts consumed" \
   || bad "pre-drop census row counts not consumed"
+grep -Fq 'census dataqna.dataqna.items restored=123 live=42 prev=130' "$T/run1b.log" \
+  && ok "qualified keys are literal in current and previous count files" \
+  || bad "qualified count lookup matched a different key"
 
 # --- test 2: genuinely concurrent second run is skipped ---
 rm -f "$T/raise-stub-ran" "$T/push-stub-ran"

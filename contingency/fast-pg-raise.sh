@@ -20,7 +20,7 @@
 #   PGPW_FILE   (default $HOME/tmp/secrets/pg-fast-raise-t1037u.pw; generated if missing)
 #   DUMPS_DIR   (default $HOME/tmp/pg-fast-raise-t1037u/dumps; storagebox copies staged here)
 #   JOBS        (default 4, passed as pg_restore -j)
-#   DBS         (default "aisl website biz_metrics relay relay_dev umami")
+#   DBS         (default "aisl website biz_metrics dataqna relay relay_dev umami")
 #   SEQUENTIAL  (default 0; when 1, restore DBs one by one and record per-DB
 #                wall seconds in $LOGDIR/per-db-times.txt — the weekly
 #                stored-backup drill needs per-DB timings)
@@ -28,7 +28,7 @@
 #                instead of named volume ${CONTAINER}-data, e.g. when the
 #                stage filesystem has more free space than Docker's data-root)
 #   DROP_AFTER_CENSUS (default 0; when 1 with SEQUENTIAL=1, record per-DB
-#                size/public-table/key-table census right after each DB
+#                size/user-table/key-table census right after each DB
 #                restores and DROP DATABASE immediately so peak disk usage is
 #                bounded by the single largest DB instead of the sum of all DBs)
 #
@@ -43,7 +43,7 @@ PGUSER="${PGUSER:-drill_admin}"
 PGPW_FILE="${PGPW_FILE:-$HOME/tmp/secrets/pg-fast-raise-t1037u.pw}"
 DUMPS_DIR="${DUMPS_DIR:-$HOME/tmp/pg-fast-raise-t1037u/dumps}"
 JOBS="${JOBS:-4}"
-DBS="${DBS:-aisl website biz_metrics relay relay_dev umami}"
+DBS="${DBS:-aisl website biz_metrics dataqna relay relay_dev umami}"
 SEQUENTIAL="${SEQUENTIAL:-0}"
 PGDATA_DIR="${PGDATA_DIR:-}"
 DROP_AFTER_CENSUS="${DROP_AFTER_CENSUS:-0}"
@@ -171,10 +171,11 @@ if [[ "$SEQUENTIAL" == "1" ]]; then
     if [[ "$DROP_AFTER_CENSUS" == "1" ]]; then
       bytes="$(docker exec "$CONTAINER" psql -U "$PGUSER" -d "$db" -tAc "SELECT pg_database_size(current_database());" 2>/dev/null | tr -d '[:space:]' || true)"
       [[ "$bytes" =~ ^[0-9]+$ ]] && echo "$db $bytes" >>"$LOGDIR/per-db-sizes.txt" || true
-      tables="$(docker exec "$CONTAINER" psql -U "$PGUSER" -d "$db" -tAc "SELECT count(*) FROM pg_tables WHERE schemaname='public';" 2>/dev/null | tr -d '[:space:]' || true)"
+      tables="$(docker exec "$CONTAINER" psql -U "$PGUSER" -d "$db" -tAc "SELECT count(*) FROM pg_tables WHERE schemaname <> 'information_schema' AND schemaname !~ '^pg_';" 2>/dev/null | tr -d '[:space:]' || true)"
       echo "$db ${tables:-unavailable}" >>"$LOGDIR/per-db-tables.txt"
       for table in $(key_tables_for_db "$db"); do
-        rc="$(docker exec "$CONTAINER" psql -U "$PGUSER" -d "$db" -tAc "SELECT count(*) FROM \"${table}\";" 2>/dev/null | tr -d '[:space:]' || true)"
+        quoted="\"${table//\"/\"\"}\""
+        rc="$(docker exec "$CONTAINER" psql -U "$PGUSER" -d "$db" -tAc "SELECT count(*) FROM ${quoted/./\".\"};" 2>/dev/null | tr -d '[:space:]' || true)"
         echo "$db.$table=${rc:-unavailable}" >>"$LOGDIR/per-db-counts.env"
       done
       log "census recorded for $db (tables=${tables:-unavailable}, size=${bytes:-0}B); dropping $db to bound peak disk"
@@ -214,8 +215,8 @@ if [[ "$DROP_AFTER_CENSUS" != "1" ]]; then
   docker exec "$CONTAINER" psql -U "$PGUSER" -d postgres -c \
     "SELECT datname, pg_size_pretty(pg_database_size(datname)) FROM pg_database WHERE datname IN (${in_clause}) ORDER BY 1;"
   for db in $DBS; do
-    n="$(docker exec "$CONTAINER" psql -U "$PGUSER" -d "$db" -tAc "SELECT count(*) FROM pg_tables WHERE schemaname='public';" 2>/dev/null || echo '?')"
-    log "public tables in $db: $n"
+    n="$(docker exec "$CONTAINER" psql -U "$PGUSER" -d "$db" -tAc "SELECT count(*) FROM pg_tables WHERE schemaname <> 'information_schema' AND schemaname !~ '^pg_';" 2>/dev/null || echo '?')"
+    log "user tables in $db: $n"
   done
 fi
 
