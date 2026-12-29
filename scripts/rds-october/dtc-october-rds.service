@@ -1,0 +1,10 @@
+[Unit]
+Description=Verify and delete approved October 2026 main RDS recovery points
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/git/burn-ws/mm-main
+ExecStart=/usr/bin/python3 -B scripts/rds-october/daily.py
+TimeoutStartSec=20min
+UMask=0077
+NoNewPrivileges=yes

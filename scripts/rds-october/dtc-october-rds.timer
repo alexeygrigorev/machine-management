@@ -1,0 +1,10 @@
+[Unit]
+Description=Daily October RDS deletion at 00:05 UTC with hourly retries until verified
+
+[Timer]
+OnCalendar=*-*-* *:05:00 UTC
+AccuracySec=30s
+Persistent=true
+
+[Install]
+WantedBy=timers.target
