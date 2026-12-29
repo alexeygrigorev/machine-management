@@ -5,7 +5,8 @@ AISL Click is the first [on-demand staging candidate](../on-demand/). This rehea
 | Name | Role |
 | --- | --- |
 | aisl-click-edge.dtcdev.click | Test ingress on contabo-obs, 62.171.137.73. The isolated site block in [test.caddy](test.caddy) is appended to the shared Caddyfile at /data/umami/Caddyfile. |
-| aisl-click-canary.dtcdev.click | HTTPS upstream on contabo-b, 169.58.124.141. Primary Coolify, dtc-prod staging, service lbhujkrmp1bbtihggqekcxey, redirector port 8080. |
+| aisl-wake.dtcdev.click | Active HTTPS upstream on contabo-b, socket-activated behind Traefik. Restricted to the test edge and operator IPs. |
+| aisl-click-canary.dtcdev.click | Stopped warm fallback on contabo-b, 169.58.124.141. Primary Coolify, dtc-prod staging, service lbhujkrmp1bbtihggqekcxey, redirector port 8080. |
 | d2da54idgcr11s.cloudfront.net | AWS rollback origin independent of apex DNS. Retain the distribution, API Gateway, Lambda, certificate and hosted zone. |
 
 [Source 983c32f](https://github.com/alexeygrigorev/aisl-click/commit/983c32fb3dd80e0b125cf1ff1ce7e2a4fcfeaf07)
@@ -21,9 +22,11 @@ Run from the repository root. The check uses the Python standard library, verifi
 ```sh
 python3 edge/aisl-click/check.py
 python3 edge/aisl-click/check.py aisl.click
-python3 edge/aisl-click/check.py aisl-click-canary.dtcdev.click
+python3 edge/aisl-click/check.py aisl-wake.dtcdev.click
 python3 edge/aisl-click/check.py d2da54idgcr11s.cloudfront.net
 ```
+
+At 13:30 UTC the same 114 comparisons passed with the on-demand origin, including the switch to CloudFront and back. The previous warm staging service is stopped.
 
 At 12:03 UTC the public test edge served Coolify, then CloudFront, then Coolify. Each phase passed all 19 HTTP and 19 HTTPS cases. The /healthz response changed from 200 to 404 and back to 200. Both pre-existing analytics hosts retained their HTTP status over TLS. The origin-only probes cover HTTPS.
 
@@ -33,4 +36,4 @@ The operator Storagebox copy is under backups/aws-exit/aisl-click/ followed by t
 
 Change only the test site's HTTPS upstream and upstream Host. Use the independent CloudFront origin above to rehearse rollback. Check live config against disk first, validate the candidate, reload gracefully and recheck other virtual hosts. Avoid proxying to the apex itself, which could create a loop.
 
-Run both protocol probes after each change. Restore the last passing configuration immediately on a mismatch. Finish with the test edge pointing at the Coolify origin. This exercise covers routing only. A stateful app also needs a write fence, full reconciliation and a verified recovery path before traffic can return to its previous writer.
+Run both protocol probes after each change. Restore the last passing configuration immediately on a mismatch. Finish with the test edge pointing at the verified on-demand origin. If runtime units are unavailable after reboot, use CloudFront until the listener is restored. This exercise covers routing only. A stateful app also needs a write fence, full reconciliation and a verified recovery path before traffic can return to its previous writer.

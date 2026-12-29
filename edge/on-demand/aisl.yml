@@ -1,7 +1,7 @@
 http:
   routers:
     exit-wake-aisl:
-      rule: Host(`aisl-wake.dtcdev.click`) && ClientIP(`135.181.114.209/32`)
+      rule: Host(`aisl-wake.dtcdev.click`) && (ClientIP(`135.181.114.209/32`) || ClientIP(`62.171.137.73/32`))
       entryPoints: [https]
       tls:
         certResolver: letsencrypt

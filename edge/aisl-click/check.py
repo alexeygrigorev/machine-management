@@ -6,7 +6,7 @@ import http.client
 import sys
 
 EDGE = "aisl-click-edge.dtcdev.click"
-ORIGIN = "aisl-click-canary.dtcdev.click"
+ORIGIN = "aisl-wake.dtcdev.click"
 AWS = "d2da54idgcr11s.cloudfront.net"
 APEX = "aisl.click"
 ROOT = "https://aishippinglabs.com/"

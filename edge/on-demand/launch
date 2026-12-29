@@ -1,11 +1,16 @@
 #!/bin/bash
 set -eu
-[[ "$1" =~ ^[a-z0-9-]+$ && "$IMAGE" =~ @sha256:[a-f0-9]{64}$ && "$PORT" =~ ^[0-9]{4,5}$ ]]
+[[ "$1" =~ ^[a-z0-9-]+$ && "$IMAGE" =~ (^|@)sha256:[a-f0-9]{64}$ && "$PORT" =~ ^[0-9]{4,5}$ ]]
+extra=()
+if [[ "${INDEX_DIR:-}" ]]; then
+  [[ "$INDEX_DIR" == "/run/exit-wake/$1/index" ]]
+  extra+=(--mount "type=bind,src=$INDEX_DIR,dst=/index,readonly")
+fi
 docker run --no-healthcheck --pull=never --rm --detach --name "exit-wake-$1" \
   --label "agent.session=$SESSION" --label "exit.origin=$1" \
   --read-only --tmpfs /tmp:rw,noexec,nosuid,nodev,size=16m \
   --security-opt=no-new-privileges --cap-drop=ALL --pids-limit=64 \
-  --memory="$MEMORY" --cpus=0.5 --publish "127.0.0.1:$PORT:8080" "$IMAGE"
+  --memory="$MEMORY" --cpus=0.5 --publish "127.0.0.1:$PORT:8080" "${extra[@]}" "$IMAGE"
 for attempt in {1..120}; do
   if curl --silent --fail --max-time 0.4 --output /dev/null "http://127.0.0.1:$PORT$READY"; then
     exit 0

@@ -6,7 +6,7 @@ http://aisl-click-edge.dtcdev.click {
     respond 403
 }
 https://aisl-click-edge.dtcdev.click {
-    reverse_proxy https://aisl-click-canary.dtcdev.click {
-        header_up Host aisl-click-canary.dtcdev.click
+    reverse_proxy https://aisl-wake.dtcdev.click {
+        header_up Host aisl-wake.dtcdev.click
     }
 }
