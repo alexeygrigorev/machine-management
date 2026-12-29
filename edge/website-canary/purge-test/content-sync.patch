@@ -1,0 +1,77 @@
+--- a/.github/workflows/content-sync.yml
++++ b/.github/workflows/content-sync.yml
+@@ -63,9 +63,13 @@
+             repository: DataTalksClub/podwiki
+     outputs:
+       synced_dtc_content: ${{ steps.sync.outputs.synced_dtc_content }}
++      purge_ready_dtc_content: ${{ steps.sync.outputs.purge_ready_dtc_content }}
+       synced_dtc_faq: ${{ steps.sync.outputs.synced_dtc_faq }}
++      purge_ready_dtc_faq: ${{ steps.sync.outputs.purge_ready_dtc_faq }}
+       synced_dtc_docs: ${{ steps.sync.outputs.synced_dtc_docs }}
++      purge_ready_dtc_docs: ${{ steps.sync.outputs.purge_ready_dtc_docs }}
+       synced_dtc_podwiki: ${{ steps.sync.outputs.synced_dtc_podwiki }}
++      purge_ready_dtc_podwiki: ${{ steps.sync.outputs.purge_ready_dtc_podwiki }}
+       range_dtc_content: ${{ steps.sync.outputs.range_dtc_content }}
+       range_dtc_faq: ${{ steps.sync.outputs.range_dtc_faq }}
+       range_dtc_docs: ${{ steps.sync.outputs.range_dtc_docs }}
+@@ -76,6 +80,7 @@
+       SOURCE: ${{ matrix.source }}
+       CONTENT_REPOSITORY: ${{ matrix.repository }}
+       FORCE: ${{ inputs.force == true }}
++      VERSIONED_PURGE: ${{ vars.WEBSITE_VERSIONED_PURGE }}
+       GH_TOKEN: ${{ github.token }}
+     steps:
+       - name: Sync DataTalksClub/content into production
+@@ -144,6 +149,19 @@
+             case "$(jq -r .status <<< "$latest")" in
+               running|queued) continue ;;
+               success)
++                if [[ "$VERSIONED_PURGE" == true ]]; then
++                  # The engine saves the terminal log before updating the source.
++                  # Match timestamps too: a force-run can repeat the same SHA.
++                  if ! jq -e --arg head "$head" --arg source "$SOURCE" '
++                    .source == $source and .last_sync_status == "success" and
++                    .last_synced_commit == $head and .latest_sync.commit == $head and
++                    (.latest_sync.finished_at | type == "string" and length > 0) and
++                    .last_synced_at == .latest_sync.finished_at
++                  ' <<< "$current" > /dev/null; then
++                    continue
++                  fi
++                  echo "purge_ready_${SOURCE//-/_}=true" >> "$GITHUB_OUTPUT"
++                fi
+                 jq . <<< "$current"
+                 echo "Synchronised ${CONTENT_REPOSITORY}@$(jq -r .commit <<< "$latest")"
+                 echo "synced_${SOURCE//-/_}=true" >> "$GITHUB_OUTPUT"
+@@ -196,3 +214,32 @@
+         needs.sync.outputs.range_dtc_faq,
+         needs.sync.outputs.range_dtc_docs,
+         needs.sync.outputs.range_dtc_podwiki) }}
++
++  versioned-purge:
++    name: Rotate Staged Website Cache Namespace
++    needs: sync
++    if: >-
++      ${{ !cancelled() && github.ref == 'refs/heads/main' &&
++          vars.WEBSITE_VERSIONED_PURGE == 'true' && (
++            needs.sync.outputs.purge_ready_dtc_content == 'true' ||
++            needs.sync.outputs.purge_ready_dtc_faq == 'true' ||
++            needs.sync.outputs.purge_ready_dtc_docs == 'true' ||
++            needs.sync.outputs.purge_ready_dtc_podwiki == 'true') }}
++    permissions: {}
++    environment: website-versioned-purge
++    runs-on:
++      group: website-versioned-purge
++      labels: website-versioned-purge
++    timeout-minutes: 3
++    steps:
++      - name: Rotate the local staged cache
++        shell: bash
++        run: |
++          set -euo pipefail
++          for delay in 1 4; do
++            if sudo -n /usr/local/sbin/website-versioned-purge; then
++              exit 0
++            fi
++            sleep "$delay"
++          done
++          sudo -n /usr/local/sbin/website-versioned-purge

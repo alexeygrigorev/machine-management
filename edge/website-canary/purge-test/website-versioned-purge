@@ -1,0 +1,10 @@
+#!/bin/sh
+set -eu
+
+if [ "$#" -ne 0 ]; then
+    exit 64
+fi
+PATH=/usr/bin:/bin
+export PATH
+cd /opt/website-edge-canary
+exec /usr/bin/python3 -I /usr/local/lib/website-canary/purge.py purge

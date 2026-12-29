@@ -53,3 +53,6 @@ new body. It restores the baseline and verifies MISS then HIT with that body
 under a third namespace. The rollback runs in cleanup if an assertion fails.
 After an interruption that prevents cleanup, restore the baseline fixture
 contents and run `purge` once.
+
+The [disabled website content-sync integration](CONTENT-SYNC.md) includes
+the review patch and offline checks against the website workflow.
