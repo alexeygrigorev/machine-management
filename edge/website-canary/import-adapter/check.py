@@ -1,9 +1,10 @@
 """Offline regression checks for the rehearsal's exact-path gzip decoder."""
 
 import gzip
+import hashlib
 from io import BytesIO
 from unittest import TestCase, main
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from normalize import LIMIT, PATH, WIRE_LIMIT, application, decode
 
@@ -70,6 +71,68 @@ class Decoder(TestCase):
             },
         )
         connection.return_value.close.assert_called_once()
+
+    @patch("normalize.http.client.HTTPConnection")
+    def test_only_complete_inspection_can_release_original_bytes(self, connection):
+        plain = b"x" * LIMIT
+        wire = gzip.compress(plain, mtime=123)
+        expected = hashlib.sha256(plain).hexdigest().encode()
+
+        def dispatch(receipt, status=200):
+            connection.reset_mock()
+            inspect, cache = Mock(), Mock()
+            connection.side_effect = [inspect, cache]
+            inspect.getresponse.return_value.status = status
+            if isinstance(receipt, Exception):
+                inspect.getresponse.side_effect = receipt
+            else:
+                inspect.getresponse.return_value.read.return_value = receipt
+            response = cache.getresponse.return_value
+            response.status = 200
+            response.read.return_value = b"done"
+            response.getheaders.return_value = []
+            result = []
+            env = dict(
+                REQUEST_METHOD="POST",
+                RAW_URI=PATH,
+                CONTENT_TYPE="application/json",
+                CONTENT_LENGTH=str(len(wire)),
+                HTTP_CONTENT_ENCODING="gzip",
+            )
+            application(
+                {**env, "wsgi.input": BytesIO(wire)},
+                lambda status, headers: result.append(int(status.split()[0])),
+            )
+            inspect.request.assert_called_once_with(
+                "POST",
+                PATH,
+                plain,
+                {"Host": "datatalks.club", "Content-Type": "application/json"},
+            )
+            inspect.close.assert_called_once()
+            if result[0] != 200:
+                cache.request.assert_not_called()
+                self.assertEqual(connection.call_count, 1)
+            else:
+                self.assertEqual(connection.call_args.args, ("127.0.0.1", 8081))
+                cache.request.assert_called_once_with(
+                    "POST",
+                    PATH,
+                    wire,
+                    {
+                        "Host": "datatalks.club",
+                        "Content-Type": "application/json",
+                        "Content-Encoding": "gzip",
+                    },
+                )
+                cache.close.assert_called_once()
+            return result[0]
+
+        for bad in (b"", expected[:-1], expected + b"x", b"0" * 64, TimeoutError()):
+            self.assertEqual(dispatch(bad), 502)
+        self.assertEqual(dispatch(expected, 503), 502)
+        self.assertEqual(dispatch(expected, 403), 403)
+        self.assertEqual(dispatch(expected), 200)
 
 
 if __name__ == "__main__":

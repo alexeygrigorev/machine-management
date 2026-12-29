@@ -196,6 +196,12 @@ def main():
         isolated_ingress(ingress_conf, 8084 if args.normalize else 8082)
         waf_conf = scratch / "waf.conf"
         waf_conf.write_bytes((CANARY / "waf.conf").read_bytes())
+        inspection_conf = scratch / "inspection.conf"
+        if args.normalize:
+            inspection_conf.write_bytes(
+                waf_conf.read_bytes()
+                + b'\nSecRule ARGS "@contains DTC_PRIVATE_DENY_IN_BODY" "id:1000106,phase:2,deny,status:403,nolog,t:none"\n'
+            )
         print(
             f"cache.conf SHA-256 {hashlib.sha256(cache_source).hexdigest()}", flush=True
         )
@@ -382,9 +388,13 @@ def main():
             for role, port, spec in zip(
                 ("waf", "import-waf"), (8080, 8082), waf_specs, strict=True
             ):
+                inspect_only = args.normalize and role == "import-waf"
+                rules = inspection_conf if inspect_only else waf_conf
                 environment = {
                     **spec["environment"],
-                    "BACKEND": "http://127.0.0.1:8081",
+                    "BACKEND": "http://127.0.0.1:8085"
+                    if inspect_only
+                    else "http://127.0.0.1:8081",
                     "PORT": str(port),
                     "SSL_PORT": str(8443 + port - 8080),
                     "RESOLVERS": "127.0.0.1",
@@ -401,7 +411,7 @@ def main():
                     "--memory",
                     str(spec["mem_limit"]),
                     "--mount",
-                    f"type=bind,src={waf_conf},dst=/etc/modsecurity.d/owasp-crs/rules/REQUEST-900-EXCLUSION-RULES-BEFORE-CRS.conf,readonly",
+                    f"type=bind,src={rules},dst=/etc/modsecurity.d/owasp-crs/rules/REQUEST-900-EXCLUSION-RULES-BEFORE-CRS.conf,readonly",
                     *options,
                 )
             container(
@@ -485,11 +495,19 @@ def main():
                 process.stdin.write(stdin)
                 process.stdin.close()
 
-            gunicorn("website.wsgi:application", 8000, credentials)
+            gunicorn(
+                "witness:origin" if args.normalize else "website.wsgi:application",
+                8000,
+                credentials,
+            )
             if args.normalize:
+                gunicorn("witness:receipt", 8085, "{}")
                 gunicorn("normalize:application", 8084, "{}")
                 until(
-                    lambda: ":8084 " in output(*timeout_prefix, "ss", "-Htln"),
+                    lambda: all(
+                        f":{port} " in output(*timeout_prefix, "ss", "-Htln")
+                        for port in (8084, 8085)
+                    ),
                     "private gzip adapter",
                 )
             run(*private, HERE / "verify.py", cwd=source, input=credentials, text=True)

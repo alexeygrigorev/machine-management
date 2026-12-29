@@ -1,5 +1,6 @@
 """Private rehearsal only. Decode one bounded gzip member before CRS inspection."""
 
+import hashlib
 import http.client
 from http import HTTPStatus
 import zlib
@@ -74,9 +75,28 @@ def application(env, start_response):
         key = "HTTP_" + name.upper().replace("-", "_")
         if key in env:
             headers[name] = env[key]
-    conn = http.client.HTTPConnection("127.0.0.1", 8082, timeout=12)
+    # The inspection listener terminates at a receipt-only backend, never Django.
+    inspector = http.client.HTTPConnection("127.0.0.1", 8082, timeout=12)
     try:
-        conn.request("POST", PATH, body, headers)
+        inspector.request("POST", PATH, body, headers.copy())
+        result = inspector.getresponse()
+        if result.status != 200:
+            return reply(
+                result.status if result.status in (400, 403, 413, 429) else 502
+            )
+        if result.read(65) != hashlib.sha256(body).hexdigest().encode():
+            return reply(502)
+    except (OSError, http.client.HTTPException):
+        return reply(502)
+    finally:
+        inspector.close()
+
+    # http.client computes Content-Length from the unchanged, original bytes.
+    if env.get("HTTP_CONTENT_ENCODING"):
+        headers["Content-Encoding"] = env["HTTP_CONTENT_ENCODING"]
+    conn = http.client.HTTPConnection("127.0.0.1", 8081, timeout=12)
+    try:
+        conn.request("POST", PATH, wire, headers)
         res = conn.getresponse()
         data = res.read(LIMIT + 1)
         if len(data) > LIMIT:
@@ -88,6 +108,7 @@ def application(env, start_response):
             "x-website-canary-cache",
             "x-website-canary-cache-version",
             "x-request-id",
+            "x-rehearsal-wire-sha256",
         }
         return reply(
             res.status,

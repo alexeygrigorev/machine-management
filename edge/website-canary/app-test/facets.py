@@ -1,6 +1,7 @@
 """Authenticated facets import probes and disposable database assertions."""
 
 import gzip
+import hashlib
 import json
 import os
 import time
@@ -19,6 +20,7 @@ APP_WIRE_LIMIT = 2 * 1024 * 1024
 IMPORT_LIMIT = 8 * 1024 * 1024
 EVIDENCE = "The synthetic workshop stores weather observations in BigQuery."
 SECTION = "A weather station measures air temperature and wind. Archive the readings for the next lesson. "
+BODY_DENY_MARKER = "DTC_PRIVATE_DENY_IN_BODY"
 
 
 def _credential():
@@ -69,7 +71,7 @@ def _item(repo):
     }
 
 
-def _body(repos, size=None):
+def _body(repos, size=None, *, brief_suffix=""):
     items = [_item(repo) for repo in repos]
 
     def encode():
@@ -78,11 +80,14 @@ def _body(repos, size=None):
         ).encode()
 
     if size is not None:
-        per_item, remainder = divmod(size - len(encode()), len(items))
+        per_item, remainder = divmod(
+            size - len(encode()) - len(brief_suffix), len(items)
+        )
         assert per_item > 0
         for index, item in enumerate(items):
             length = per_item + (index < remainder)
             item["brief"] += (SECTION * (length // len(SECTION) + 1))[:length]
+    items[-1]["brief"] += brief_suffix
     body = encode()
     assert size is None or len(body) == size
     return body
@@ -107,18 +112,25 @@ def _absent(repos):
 def check_facets(browser, expect):
     from courses.models import ProjectRepoEnrichment
 
+    normalize = os.environ.get("REHEARSAL_NORMALIZE") == "1"
     dense = [f"fixture-weather/course-project-{index:03d}" for index in range(100)]
+    gzip_dense = (
+        [f"fixture-weather/gzip-project-{index:03d}" for index in range(100)]
+        if normalize
+        else []
+    )
     controls = {
         kind: [f"fixture-weather/{kind}-control"]
         for kind in ("gzip", "wire", "inflate", "expanded-wire")
     }
     ProjectRepoEnrichment.objects.bulk_create(
         ProjectRepoEnrichment(repo=repo, repo_lower=repo)
-        for repo in dense + [repo for repos in controls.values() for repo in repos]
+        for repo in dense
+        + gzip_dense
+        + [repo for repos in controls.values() for repo in repos]
     )
     auth = _credential()
     gzip_headers = {**auth, "Content-Encoding": "gzip"}
-    normalize = os.environ.get("REHEARSAL_NORMALIZE") == "1"
 
     def post(label, data, status, cache, *, headers=auth, direct=False, expanded=None):
         size = f"{len(data)} B wire"
@@ -128,6 +140,16 @@ def check_facets(browser, expect):
             "POST", IMPORT, data=data, headers=headers, direct=direct
         )
         expect(response, status, cache, f"facets {label} ({size})")
+        if (
+            normalize
+            and not direct
+            and status == 200
+            and headers.get("Content-Encoding") == "gzip"
+        ):
+            assert (
+                response.headers.get("X-Rehearsal-Wire-SHA256")
+                == hashlib.sha256(data).hexdigest()
+            ), label
         if not direct:
             time.sleep(1.05)  # Match the ingress limit of one import per second.
         return response
@@ -135,6 +157,15 @@ def check_facets(browser, expect):
     def created(response, count):
         payload = response.json()
         assert (payload["created"], payload["rejected"], payload["total"]) == (
+            count,
+            0,
+            count,
+        )
+        assert not payload["dry_run"]
+
+    def unchanged(response, count):
+        payload = response.json()
+        assert (payload["unchanged"], payload["rejected"], payload["total"]) == (
             count,
             0,
             count,
@@ -206,6 +237,7 @@ def check_facets(browser, expect):
         headers=gzip_headers,
         expanded=len(large),
     )
+    _absent(controls["inflate"])
     post(
         "gzip expansion ceiling + 1 direct to Django",
         packed,
@@ -232,7 +264,7 @@ def check_facets(browser, expect):
             headers=gzip_headers,
             expanded=len(body),
         )
-        assert (response.json()["unchanged"], response.json()["rejected"]) == (100, 0)
+        unchanged(response, 100)
     else:
         post(
             "raw gzip 100-item replay",
@@ -255,15 +287,16 @@ def check_facets(browser, expect):
     above_wire_limit = _body(expanded, APP_WIRE_LIMIT + 1)
     packed_above_wire = gzip.compress(above_wire_limit, mtime=0)
     if normalize:
-        post(
+        response = post(
             "normalized gzip beyond Django wire limit",
             packed_above_wire,
-            413,
+            200,
             "BYPASS",
             headers=gzip_headers,
             expanded=len(above_wire_limit),
         )
-        _absent(expanded)
+        created(response, 1)
+        assert _stored(expanded) == set(expanded)
     response = post(
         "gzip beyond Django wire limit direct to Django",
         packed_above_wire,
@@ -273,11 +306,53 @@ def check_facets(browser, expect):
         direct=True,
         expanded=len(above_wire_limit),
     )
-    created(response, 1)
+    if normalize:
+        unchanged(response, 1)
+    else:
+        created(response, 1)
     assert _stored(expanded) == set(expanded)
     assert _stored(dense) == set(dense)
+
+    if normalize:
+        marked = _body(gzip_dense, IMPORT_LIMIT, brief_suffix=" " + BODY_DENY_MARKER)
+        assert marked.endswith((BODY_DENY_MARKER + '"}]}').encode())
+        post(
+            "normalized gzip body-only WAF rejection at expansion limit",
+            gzip.compress(marked, mtime=0),
+            403,
+            "-",
+            headers=gzip_headers,
+            expanded=len(marked),
+        )
+        _absent(gzip_dense)
+
+        payload = _body(gzip_dense, IMPORT_LIMIT)
+        packed_dense = gzip.compress(payload, mtime=0)
+        response = post(
+            "normalized gzip 100-item write at expansion limit",
+            packed_dense,
+            200,
+            "BYPASS",
+            headers=gzip_headers,
+            expanded=len(payload),
+        )
+        created(response, 100)
+        assert _stored(gzip_dense) == set(gzip_dense)
+        response = post(
+            "gzip 100-item replay at expansion limit direct to Django",
+            packed_dense,
+            200,
+            "-",
+            headers=gzip_headers,
+            direct=True,
+            expanded=len(payload),
+        )
+        unchanged(response, 100)
+        assert _stored(gzip_dense) == set(gzip_dense)
+
     print(
-        "PASS facets database state: 100 dense repositories and two gzip control repositories "
+        f"PASS facets database state: {len(dense) + len(gzip_dense)} dense repositories "
+        "and two gzip control repositories "
         "have the expected fact; rejected cases wrote no facets",
         flush=True,
     )
