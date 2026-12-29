@@ -254,3 +254,24 @@ simulates the failure result: detection itself is covered by the unit tests.
 A `routine_alert` goes to the on-call and orchestrator inboxes only. It does
 not wake Developer or email Alexey. The path depends on the production Dapier
 workflow, so repeat this test after the Dapier cutover.
+
+## Full-size restore with Dapier data, 29 December 18:21 to 18:28 UTC
+
+The whole instance was rebuilt on RMTHZ from the Storagebox only: base
+`20261229T121916Z-f5d2bb` plus 238 WAL segments, every file checked against
+its recorded SHA-256. The base predates the `dapier_rehearsal` database, so
+all of that data came from WAL replay.
+
+| Step | Time |
+| --- | ---: |
+| Copy and verify base and WAL | 14 s |
+| Extract, start and replay to the end of the archive | 137 s |
+
+`dapier_rehearsal`: 891,447 application rows in 16 source tables. For all 22
+tables, row counts and per-table content digests equal the live source, as do
+34 indexes and 63 constraints. The replay ended at the last committed
+transaction, 18:04:06 UTC.
+
+- `dapier_rehearsal` is not in the daily logical dumps. Base and WAL cover it.
+- PostgreSQL settings came from the values stored with the base.
+- The restored copy held real mail and was deleted after the comparison.
