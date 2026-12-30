@@ -49,7 +49,13 @@ def configure():
     STATE.mkdir(mode=0o700, exist_ok=True)
     for name, listener in PORTS.items():
         settings = dict(x.split("=", 1) for x in (CONFIG / (name + ".env")).read_text().splitlines() if x)
-        run("docker", "image", "inspect", "--format", "{{.Id}}", settings["IMAGE"])
+        # AISL is a native systemd service; the optional search image is independent.
+        if name == "search":
+            if run("docker", "image", "inspect", "--format", "{{.Id}}", settings["IMAGE"], check=False).returncode:
+                print("optional search image absent, skipping search")
+                continue
+        elif name != "aisl":
+            run("docker", "image", "inspect", "--format", "{{.Id}}", settings["IMAGE"])
         if "INDEX_DIR" in settings and not (Path(settings["INDEX_DIR"]) / "search-index.zsx").is_file():
             raise RuntimeError("missing index")
         folder = UNIT / f"exit-wake@{name}.socket.d"
@@ -71,9 +77,11 @@ def configure():
             firewall("-I", rule)
     run("systemctl", "daemon-reload")
     for name in PORTS:
+        if not (UNIT / f"exit-wake@{name}.socket.d/20-bridge.conf").exists():
+            continue
         run("systemctl", "start", f"exit-wake@{name}.socket")
         run("systemctl", "is-active", f"exit-wake@{name}.socket")
-    print("verified listeners", *PORTS, bridge, gateway, source)
+    print("verified available listeners", bridge, gateway, source)
 
 
 def stop():

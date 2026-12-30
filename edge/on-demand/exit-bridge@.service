@@ -1,0 +1,17 @@
+[Unit]
+Description=Restore %i restricted listener after Coolify bridge setup
+Requires=docker.service
+After=docker.service ufw.service network-online.target
+PartOf=docker.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/python3 -IB /usr/local/lib/exit-wake/bridge.py %i
+Restart=on-failure
+RestartSec=15s
+TimeoutStartSec=90s
+
+[Install]
+WantedBy=multi-user.target
