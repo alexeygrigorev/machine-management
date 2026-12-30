@@ -124,6 +124,7 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 case "$url" in
+  https://mcp.test/*) mode="${STUB_MCP:-discovery}" ;;
   https://ready.test/*) mode="${STUB_READY:-ok}" ;;
   https://web.test/*) mode="${STUB_WEB:-ok}" ;;
   *) mode=ok ;;
@@ -132,6 +133,8 @@ case "$mode" in
   dns) echo "curl: (6) Could not resolve host: ${url#https://}" >&2; printf '000'; exit 6 ;;
   refused) echo "curl: (7) Failed to connect to host port 443: Connection refused" >&2; printf '000'; exit 7 ;;
   503) [[ -n "$out" ]] && printf 'unavailable' > "$out"; printf '503'; exit 0 ;;
+  discovery) printf '{"resource_name": "DataOps MCP"}' > "$out"; printf '200'; exit 0 ;;
+  dataops) printf '{"status": "ok"}' > "$out"; printf '200'; exit 0 ;;
   *) [[ -n "$out" ]] && printf '{"status":"ready"}' > "$out"; printf '200'; exit 0 ;;
 esac
 EOF
@@ -218,14 +221,14 @@ cat > "$B/ssh" <<'EOF2'
 echo "$(/bin/date -u -d '60 seconds ago' '+%Y-%m-%dT%H:%M:%SZ') ALL_OK"
 EOF2
 chmod +x "$B/msmtp" "$B/ssh"
-dm() { # dir now ready-mode
+dm() { # dir now ready-mode [urls] [mcp-mode]
   local d="$1"; mkdir -p "$d"; touch "$d/mail"
   HOME="$d/home" CONTABO_DEADMAN_ENV_FILE=/nonexistent STATE_DIR="$d" LOCK_FILE="$d/lock" LOG_FILE="$d/cron.log" \
     DEADMAN_HOSTS=stubnode DEADMAN_MAX_LOG_AGE_SEC=999999999 LATENCY_PROBES='' LATENCY_PUSH_ENABLED=0 \
     ALERT_TO=dev@invalid.test ALERT_OPS_TO=dev@invalid.test LATENCY_ALERT_TO=dev@invalid.test \
-    DEADMAN_URLS='website_ready=https://ready.test/health/ready::"status":"ready"' \
+    DEADMAN_URLS="${4:-website_ready=https://ready.test/health/ready::\"status\":\"ready\"}" \
     MONITOR_RESOLVE_CMD="$TMP/resolve-ok" DIGEST_SCRIPT=/nonexistent \
-    STUB_NOW="$2" STUB_READY="$3" STUB_MAIL="$d/mail" \
+    STUB_NOW="$2" STUB_READY="$3" STUB_MCP="${5:-discovery}" STUB_MAIL="$d/mail" \
     PATH="$B:/usr/bin:/bin" bash "$MON/contabo-deadman.sh" >> "$d/log" 2>&1 || true
 }
 D="$TMP/d1"
@@ -245,6 +248,23 @@ check "D2b deadman: reason change (http-503 -> connect) escalates once" test \
 for t in 6000300 6000600 6000660; do dm "$D" "$t" ok; done
 check "D2c deadman: one RECOVERED (FAIL+ESCALATION+RECOVERED)" test \
   "$(subj "$D" 'RECOVERED (svc-website)')|$(mails "$D")" = "1|3"
+
+D="$TMP/dataops"
+dataops_urls='dataops_health=https://ready.test/api/health::"status":"ok" dataops_mcp_discovery=https://mcp.test/.well-known/oauth-protected-resource/mcp::"resource_name":"dataopsmcp"'
+dm "$D" 7000000 503 "$dataops_urls" 503
+dm "$D" 7000060 503 "$dataops_urls" 503
+check "DataOps waits for the 120-second threshold" test "$(mails "$D")" = 0
+dm "$D" 7000120 503 "$dataops_urls" 503
+check "API and MCP failures share one outage notification to the ops route" test \
+  "$(subj "$D" '\[OUTAGE\].*FAIL (ext-dataops_health)')|$(mails "$D")|$(grep -c '^RELAY_TO: dev@invalid.test$' "$D/mail")" = "1|1|1"
+dm "$D" 7000180 dataops "$dataops_urls" 503
+dm "$D" 7000480 dataops "$dataops_urls" 503
+check "DataOps stays open while discovery is failing" test "$(mails "$D")" = 1
+dm "$D" 7000540 dataops "$dataops_urls" discovery
+dm "$D" 7000840 dataops "$dataops_urls" discovery
+dm "$D" 7000900 dataops "$dataops_urls" discovery
+check "DataOps sends one recovery once API and discovery have both been green for 5 minutes" test \
+  "$(subj "$D" 'RECOVERED (svc-dataops_health)')|$(mails "$D")" = "1|2"
 
 echo "---- $PASS passed, $FAILN failed ----"
 [[ "$FAILN" -eq 0 ]]

@@ -55,6 +55,7 @@ incident_service() {
     courses*|cmp*) echo cmp ;;
     aishl*|aisl*) echo aisl ;;
     website*) echo website ;;
+    dataops_mcp_discovery) echo dataops_health ;; # keep the existing DataOps incident key
     *) echo "$n" ;;
   esac
 }
