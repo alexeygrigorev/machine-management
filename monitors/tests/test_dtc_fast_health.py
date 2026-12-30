@@ -28,7 +28,7 @@ def test_transient_curl28_below_threshold_does_not_alert(tmp_path):
 
     # Tick 1: transient curl 28 on three targets
     mod.update(
-        {"dev-web": "curl 28", "slop": "curl 28", "umami": "curl 28"},
+        {"website": "curl 28", "slop": "curl 28", "umami": "curl 28"},
         now=1000,
         path=state,
         notify=alerts.append,
@@ -37,14 +37,14 @@ def test_transient_curl28_below_threshold_does_not_alert(tmp_path):
     assert alerts == []
     assert json.loads(state.read_text()) == {}
     assert json.loads((tmp_path / "pending.json").read_text()) == {
-        "dev-web": 1,
+        "website": 1,
         "slop": 1,
         "umami": 1,
     }
 
     # Tick 2: still failing, still below 3
     mod.update(
-        {"dev-web": "curl 28", "slop": "curl 28", "umami": "ok"},
+        {"website": "curl 28", "slop": "curl 28", "umami": "ok"},
         now=1015,
         path=state,
         notify=alerts.append,
@@ -52,13 +52,13 @@ def test_transient_curl28_below_threshold_does_not_alert(tmp_path):
     )
     assert alerts == []
     assert json.loads((tmp_path / "pending.json").read_text()) == {
-        "dev-web": 2,
+        "website": 2,
         "slop": 2,
     }
 
     # Tick 3: all recover before reaching threshold -> pending cleared, zero alerts
     mod.update(
-        {"dev-web": "ok", "slop": "ok", "umami": "ok"},
+        {"website": "ok", "slop": "ok", "umami": "ok"},
         now=1030,
         path=state,
         notify=alerts.append,
@@ -75,7 +75,7 @@ def test_sustained_failure_alerts_on_third_tick_and_recovers_after_300s(tmp_path
 
     for i, ts in enumerate((1000, 1015, 1030), start=1):
         mod.update(
-            {"dev-web": "curl 28", "slop": "ok"},
+            {"website": "curl 28", "slop": "ok"},
             now=ts,
             path=state,
             notify=alerts.append,
@@ -84,14 +84,14 @@ def test_sustained_failure_alerts_on_third_tick_and_recovers_after_300s(tmp_path
         if i < 3:
             assert alerts == []
         else:
-            assert alerts == [["DOWN dev-web (curl 28)"]]
+            assert alerts == [["DOWN website (curl 28)"]]
 
-    assert json.loads(state.read_text()) == {"dev-web": None}
+    assert json.loads(state.read_text()) == {"website": None}
     assert json.loads((tmp_path / "pending.json").read_text()) == {}
 
     # 4th failing tick does not duplicate DOWN alert
     mod.update(
-        {"dev-web": "curl 28", "slop": "ok"},
+        {"website": "curl 28", "slop": "ok"},
         now=1045,
         path=state,
         notify=alerts.append,
@@ -101,33 +101,80 @@ def test_sustained_failure_alerts_on_third_tick_and_recovers_after_300s(tmp_path
 
     # First ok tick starts recovery timer
     mod.update(
-        {"dev-web": "ok", "slop": "ok"},
+        {"website": "ok", "slop": "ok"},
         now=1100,
         path=state,
         notify=alerts.append,
         down_confirm_ticks=3,
     )
     assert len(alerts) == 1
-    assert json.loads(state.read_text()) == {"dev-web": 1100}
+    assert json.loads(state.read_text()) == {"website": 1100}
 
     # Failure during recovery resets recovery timer without re-sending DOWN
     mod.update(
-        {"dev-web": "HTTP 502", "slop": "ok"},
+        {"website": "HTTP 502", "slop": "ok"},
         now=1200,
         path=state,
         notify=alerts.append,
         down_confirm_ticks=3,
     )
     assert len(alerts) == 1
-    assert json.loads(state.read_text()) == {"dev-web": None}
+    assert json.loads(state.read_text()) == {"website": None}
 
     # Healthy for 300s -> RECOVERED
-    mod.update({"dev-web": "ok", "slop": "ok"}, now=1300, path=state, notify=alerts.append, down_confirm_ticks=3)
-    mod.update({"dev-web": "ok", "slop": "ok"}, now=1599, path=state, notify=alerts.append, down_confirm_ticks=3)
+    mod.update({"website": "ok", "slop": "ok"}, now=1300, path=state, notify=alerts.append, down_confirm_ticks=3)
+    mod.update({"website": "ok", "slop": "ok"}, now=1599, path=state, notify=alerts.append, down_confirm_ticks=3)
     assert len(alerts) == 1
-    mod.update({"dev-web": "ok", "slop": "ok"}, now=1600, path=state, notify=alerts.append, down_confirm_ticks=3)
-    assert alerts == [["DOWN dev-web (curl 28)"], ["RECOVERED dev-web"]]
+    mod.update({"website": "ok", "slop": "ok"}, now=1600, path=state, notify=alerts.append, down_confirm_ticks=3)
+    assert alerts == [["DOWN website (curl 28)"], ["RECOVERED website"]]
     assert json.loads(state.read_text()) == {}
+
+
+def test_dev_restart_is_log_only_through_service_entry_point(tmp_path, capsys, monkeypatch):
+    state = tmp_path / "incidents.json"
+    monkeypatch.setattr(mod, "STATE", state)
+    monkeypatch.setattr(mod, "DOWN_CONFIRM_TICKS", 3)
+    monkeypatch.setattr("sys.argv", [str(SCRIPT_PATH), "--deliver"])
+
+    with mock.patch.object(mod, "probe") as probe, \
+         mock.patch.object(mod, "worker_probes", return_value={"dev-worker": "unavailable"}) as workers, \
+         mock.patch.object(mod, "deliver") as deliver:
+        probe.side_effect = lambda target: "HTTP 502" if target == mod.TARGETS["dev-web"] else "ok"
+        for _ in range(3):
+            mod.main()
+            results = json.loads(capsys.readouterr().out)
+            assert results["dev-web"] == "HTTP 502"
+            assert results["dev-worker"] == "unavailable"
+        probe.side_effect = None
+        probe.return_value = "ok"
+        workers.return_value = {"dev-worker": "ok"}
+        mod.main()
+        results = json.loads(capsys.readouterr().out)
+        assert results["dev-web"] == results["dev-worker"] == "ok"
+        deliver.assert_not_called()
+
+    assert json.loads(state.read_text()) == {}
+    assert json.loads((tmp_path / "pending.json").read_text()) == {}
+
+
+def test_legacy_dev_state_is_cleared_without_suppressing_production_mail(tmp_path):
+    state = tmp_path / "incidents.json"
+    pending = tmp_path / "pending.json"
+    state.write_text(json.dumps({"dev-web": 1000, "qna-relay": 1000}))
+    pending.write_text(json.dumps({"dev-worker": 2, "prod-worker": 2}))
+    alerts = []
+
+    mod.update(
+        {"dev-web": "ok", "dev-worker": "unavailable", "qna-relay": "ok", "prod-worker": "unavailable"},
+        now=1300,
+        path=state,
+        notify=alerts.append,
+        down_confirm_ticks=3,
+    )
+
+    assert alerts == [["RECOVERED qna-relay", "DOWN prod-worker (unavailable)"]]
+    assert json.loads(state.read_text()) == {"prod-worker": None}
+    assert json.loads(pending.read_text()) == {}
 
 
 def test_notify_failure_preserves_state_for_retry(tmp_path):

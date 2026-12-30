@@ -55,6 +55,8 @@ TARGETS = {
     "umami": ("https://umami.169.58.119.163.sslip.io/api/heartbeat", "ok", True),
 }
 STATE = Path.home() / ".local/state/dtc-fast-health/incidents.json"
+# Dev deploy restarts are expected. Probe and log these targets every tick.
+LOG_ONLY_TARGETS = ("dev-web", "dev-worker")
 RECIPIENT = "dev@dtcdev.click"
 SENDER = "alerts@dtcdev.click"
 
@@ -170,8 +172,15 @@ def update(results, now, path, notify, down_confirm_ticks=None):
     pending_path = path.with_name("pending.json")
     incidents = json.loads(path.read_text()) if path.exists() else {}
     pending = json.loads(pending_path.read_text()) if pending_path.exists() else {}
+    for name in LOG_ONLY_TARGETS:
+        # Drop state from before these targets stopped paging.
+        incidents.pop(name, None)
+        pending.pop(name, None)
+
     changes = []
     for name, result in results.items():
+        if name in LOG_ONLY_TARGETS:
+            continue
         if result != "ok":
             if name in incidents:
                 incidents[name] = None
