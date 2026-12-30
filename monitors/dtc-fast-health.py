@@ -9,8 +9,41 @@ import time
 from email.message import EmailMessage
 from pathlib import Path
 
-POOL_SCRIPT = 'set -eu\nfor pid in $(pgrep -x pgbouncer);do\nd=/proc/$pid/root/tmp\ntest -S "$d/.s.PGSQL.6432" || continue\nPGCONNECT_TIMEOUT=2 psql -X -w -h "$d" -U pgb_stats -p 6432 -d pgbouncer -Atc \'SHOW DATABASES\'|cut -d\'|\' -f1-3|grep \'^website\' || true\ndone\n'
-WORKERS = 'set -eu\nnow=$(date +%s)\nfor pid in $(pgrep -f \'^(/[^ ]*/)?python(3(\\.[0-9]+)?)? .*manage.py jobs_worker\');do\n stamp=$(stat -c %Y "/proc/$pid/root/tmp/jobs-worker.heartbeat" 2>/dev/null) || continue\n [ "$((now-stamp))" -le 90 ] || continue\n if grep -zqxF \'COOLIFY_RESOURCE_UUID=wodajblzizrjunwme3ossav3\' "/proc/$pid/environ";then echo dev-worker;fi\n if grep -zqxF \'COOLIFY_RESOURCE_UUID=k7iwuoavkuajhiyhrvpgovr2\' "/proc/$pid/environ";then echo prod-worker;fi\ndone\nfor pid in $(pgrep -x uvicorn);do\n if grep -zqxF \'event_qna.relay:application\' "/proc/$pid/cmdline" && nsenter -t "$pid" -n curl --noproxy \'*\' -fsS --max-time 3 http://127.0.0.1:8002/health/ready -o /dev/null;then echo qna-relay;fi\ndone\n'
+# Live Contabo layout since 2026-12-16 (contabo-a became contabo-ci):
+# - contabo-c hosts prod website, pg-website primary, prod-worker, and qna-relay.
+# - contabo-b hosts dev-web and dev-worker.
+DB_ROUTES_HOST = "contabo-c"
+WORKER_HOSTS = ("contabo-b", "contabo-c")
+
+POOL_SCRIPT = (
+    "set -eu\n"
+    "primary=$(docker exec pg-website psql -U pgadmin -d postgres -XtAc 'SELECT pg_is_in_recovery()' 2>/dev/null | tr -d '[:space:]' || true)\n"
+    "echo \"primary|${primary:-unknown}\"\n"
+    "ids=$(docker ps -q)\n"
+    "if [ -n \"$ids\" ]; then\n"
+    "  docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' $ids | awk '\n"
+    "    /^(READ_)?DATABASE_URL=postgres(ql)?:\\/\\// {\n"
+    "      v = $0\n"
+    "      sub(/^[A-Z_]+=[a-z]+:\\/\\//, \"\", v)\n"
+    "      sub(/^.*@/, \"\", v)\n"
+    "      sub(/[?#].*$/, \"\", v)\n"
+    "      n = index(v, \"/\")\n"
+    "      hp = n ? substr(v, 1, n - 1) : v\n"
+    "      db = n ? substr(v, n + 1) : \"\"\n"
+    "      if (db == \"website\" || db == \"website_session\" || db == \"website_replica\") {\n"
+    "        if (hp !~ /:[0-9]+$/) hp = hp \":5432\"\n"
+    "        print \"consumer|\" db \"|\" hp\n"
+    "      }\n"
+    "    }'\n"
+    "fi\n"
+    "for pid in $(pgrep -x pgbouncer || true); do\n"
+    "  d=/proc/$pid/root/tmp\n"
+    "  test -S \"$d/.s.PGSQL.6432\" || continue\n"
+    "  PGCONNECT_TIMEOUT=2 psql -X -w -h \"$d\" -U pgb_stats -p 6432 -d pgbouncer -Atc 'SHOW DATABASES' \\\n"
+    "    | awk -F'|' '$1 == \"website\" || $1 == \"website_session\" || $1 == \"website_replica\" {print \"pool|\" $1 \"|\" $2 \":\" $3}' || true\n"
+    "done\n"
+)
+WORKERS = 'set -eu\nnow=$(date +%s)\nfor pid in $(pgrep -f \'^(/[^ ]*/)?python(3(\\.[0-9]+)?)? .*manage.py jobs_worker\' || true);do\n stamp=$(stat -c %Y "/proc/$pid/root/tmp/jobs-worker.heartbeat" 2>/dev/null) || continue\n [ "$((now-stamp))" -le 90 ] || continue\n if grep -zqxF \'COOLIFY_RESOURCE_UUID=wodajblzizrjunwme3ossav3\' "/proc/$pid/environ";then echo dev-worker;fi\n if grep -zqxF \'COOLIFY_RESOURCE_UUID=k7iwuoavkuajhiyhrvpgovr2\' "/proc/$pid/environ";then echo prod-worker;fi\ndone\nfor pid in $(pgrep -x uvicorn || true);do\n if grep -zqxF \'event_qna.relay:application\' "/proc/$pid/cmdline" && nsenter -t "$pid" -n curl --noproxy \'*\' -fsS --max-time 3 http://127.0.0.1:8002/health/ready -o /dev/null;then echo qna-relay;fi\ndone\n'
 TARGETS = {
     "dev-web": ("https://dev.datatalks.club/health/ready", "status", "ready"),
     "database-routes": ("pool-routing", None, None),
@@ -30,24 +63,58 @@ SENDER = "alerts@dtcdev.click"
 CURL_CONNECT_TIMEOUT = 5
 CURL_MAX_TIME = 8
 CURL_SUBPROCESS_TIMEOUT = 11
+SSH_CONNECT_TIMEOUT = 5
+SSH_SUBPROCESS_TIMEOUT = 10
 RETRY_DELAY_SECS = 2
 RECOVERY_HOLD_SECS = 300
 DOWN_CONFIRM_TICKS = max(1, int(os.environ.get("DTC_FAST_HEALTH_DOWN_TICKS", "3")))
+
+PRIMARY_TARGET = "pg-website:5432"
+POOLER_TARGET = "website-pgbouncer-prod:6432"
+
+
+def _evaluate_database_routes(stdout):
+    primary_state = None
+    consumers = []
+    pools = []
+    for line in stdout.splitlines():
+        parts = line.split("|")
+        if len(parts) == 2 and parts[0] == "primary":
+            primary_state = parts[1]
+        elif len(parts) == 3 and parts[0] == "consumer":
+            consumers.append((parts[1], parts[2]))
+        elif len(parts) == 3 and parts[0] == "pool":
+            pools.append((parts[1], parts[2]))
+    if primary_state != "f" or not consumers:
+        return "unhealthy"
+    if any(target != PRIMARY_TARGET for _, target in pools):
+        return "unhealthy"
+    uses_pooler = False
+    for _, target in consumers:
+        if target == POOLER_TARGET:
+            uses_pooler = True
+        elif target != PRIMARY_TARGET:
+            return "unhealthy"
+    if uses_pooler and not pools:
+        return "unhealthy"
+    return "ok"
+
+
+def _run_ssh_script(host, script):
+    return subprocess.run(
+        ["ssh", "-oBatchMode=yes", f"-oConnectTimeout={SSH_CONNECT_TIMEOUT}", host, "sudo -n bash -s"],
+        input=script, capture_output=True, timeout=SSH_SUBPROCESS_TIMEOUT, text=True, check=False,
+    )
 
 
 def check(target):
     url, key, expected = target
     try:
         if url == "pool-routing":
-            result = subprocess.run(
-                ["ssh", "-oBatchMode=yes", "-oConnectTimeout=3", "contabo-a", "sudo -n bash -s"],
-                input=POOL_SCRIPT, capture_output=True, timeout=7, text=True, check=False,
-            )
-            expected_routes = {f"{name}|pg-website|5432" for name in
-                               ("website", "website_session", "website_replica")}
-            actual = [line for line in result.stdout.splitlines()
-                      if line.split("|")[0] in ("website", "website_session", "website_replica")]
-            return "ok" if not result.returncode and len(actual) == 3 and set(actual) == expected_routes else "unhealthy"
+            result = _run_ssh_script(DB_ROUTES_HOST, POOL_SCRIPT)
+            if result.returncode:
+                return "unhealthy"
+            return _evaluate_database_routes(result.stdout)
         # No redirects or cookies. A login page cannot satisfy readiness.
         result = subprocess.run(
             ["/usr/bin/curl", "-q", "--silent",
@@ -131,17 +198,19 @@ def update(results, now, path, notify, down_confirm_ticks=None):
     _write_json_if_changed(pending_path, pending)
 
 
+def _probe_workers_on_host(host):
+    try:
+        result = _run_ssh_script(host, WORKERS)
+        return set(result.stdout.splitlines()) if not result.returncode else set()
+    except (OSError, subprocess.TimeoutExpired):
+        return set()
+
+
 def worker_probes():
     names = ("prod-worker", "dev-worker", "qna-relay")
     for attempt in range(2):
-        try:
-            result = subprocess.run(
-                ["ssh", "-oBatchMode=yes", "-oConnectTimeout=3", "contabo-a", "sudo -n bash -s"],
-                input=WORKERS, capture_output=True, timeout=7, text=True, check=False,
-            )
-            ready = result.stdout.splitlines() if not result.returncode else []
-        except (OSError, subprocess.TimeoutExpired):
-            ready = []
+        with concurrent.futures.ThreadPoolExecutor(max_workers=len(WORKER_HOSTS)) as pool:
+            ready = set().union(*pool.map(_probe_workers_on_host, WORKER_HOSTS))
         if all(name in ready for name in names) or attempt:
             return {name: "ok" if name in ready else "unavailable" for name in names}
         time.sleep(1)

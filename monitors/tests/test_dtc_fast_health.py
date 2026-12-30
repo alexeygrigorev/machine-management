@@ -191,3 +191,78 @@ def test_service_unit_runs_python3_directly_with_sufficient_timeout():
     assert "ExecStart=/usr/bin/python3 %h/.local/lib/dtc-fast-health/fast_health.py --deliver" in text
     assert "uv run" not in text
     assert "TimeoutStartSec=45s" in text
+
+
+def test_evaluate_database_routes_direct_and_pooled():
+    direct_ok = "\n".join([
+        "primary|f",
+        "consumer|website|pg-website:5432",
+        "consumer|website|pg-website:5432",
+    ])
+    assert mod._evaluate_database_routes(direct_ok) == "ok"
+
+    pooled_ok = "\n".join([
+        "primary|f",
+        "consumer|website|website-pgbouncer-prod:6432",
+        "pool|website|pg-website:5432",
+    ])
+    assert mod._evaluate_database_routes(pooled_ok) == "ok"
+
+    # Standby / unknown primary must fail
+    assert mod._evaluate_database_routes("primary|t\nconsumer|website|pg-website:5432\n") == "unhealthy"
+    assert mod._evaluate_database_routes("primary|unknown\nconsumer|website|pg-website:5432\n") == "unhealthy"
+    # No consumers must fail
+    assert mod._evaluate_database_routes("primary|f\n") == "unhealthy"
+    # Retired contabo-b target must fail (direct or via pooler)
+    assert mod._evaluate_database_routes("primary|f\nconsumer|website|10.100.0.2:5432\n") == "unhealthy"
+    assert mod._evaluate_database_routes(
+        "primary|f\nconsumer|website|website-pgbouncer-prod:6432\npool|website|10.100.0.2:5432\n"
+    ) == "unhealthy"
+    # Consumer using pooler when no pooler is running must fail
+    assert mod._evaluate_database_routes(
+        "primary|f\nconsumer|website|website-pgbouncer-prod:6432\n"
+    ) == "unhealthy"
+
+
+def test_check_database_routes_targets_contabo_c():
+    ok_proc = subprocess.CompletedProcess(
+        args=[], returncode=0, stdout="primary|f\nconsumer|website|pg-website:5432\n", stderr=""
+    )
+    with mock.patch.object(mod, "_run_ssh_script", return_value=ok_proc) as ssh_mock:
+        assert mod.check(mod.TARGETS["database-routes"]) == "ok"
+        assert ssh_mock.call_args.args[0] == "contabo-c"
+
+    fail_proc = subprocess.CompletedProcess(args=[], returncode=255, stdout="", stderr="ssh failed")
+    with mock.patch.object(mod, "_run_ssh_script", return_value=fail_proc):
+        assert mod.check(mod.TARGETS["database-routes"]) == "unhealthy"
+
+
+def test_worker_probes_combines_contabo_b_and_contabo_c():
+    responses = {
+        "contabo-b": subprocess.CompletedProcess(args=[], returncode=0, stdout="dev-worker\n", stderr=""),
+        "contabo-c": subprocess.CompletedProcess(args=[], returncode=0, stdout="prod-worker\nqna-relay\n", stderr=""),
+    }
+    with mock.patch.object(mod, "_run_ssh_script", side_effect=lambda host, _script: responses[host]) as ssh_mock, \
+         mock.patch.object(mod.time, "sleep") as sleep_mock:
+        res = mod.worker_probes()
+        assert res == {"prod-worker": "ok", "dev-worker": "ok", "qna-relay": "ok"}
+        assert {call.args[0] for call in ssh_mock.call_args_list} == {"contabo-b", "contabo-c"}
+        sleep_mock.assert_not_called()
+
+
+def test_worker_probes_retries_and_reports_unavailable():
+    calls = {"contabo-b": 0, "contabo-c": 0}
+
+    def fake_ssh(host, _script):
+        calls[host] += 1
+        if host == "contabo-b":
+            return subprocess.CompletedProcess(args=[], returncode=0, stdout="dev-worker\n", stderr="")
+        # contabo-c misses qna-relay on both attempts
+        return subprocess.CompletedProcess(args=[], returncode=0, stdout="prod-worker\n", stderr="")
+
+    with mock.patch.object(mod, "_run_ssh_script", side_effect=fake_ssh), \
+         mock.patch.object(mod.time, "sleep") as sleep_mock:
+        res = mod.worker_probes()
+        assert res == {"prod-worker": "ok", "dev-worker": "ok", "qna-relay": "unavailable"}
+        assert calls == {"contabo-b": 2, "contabo-c": 2}
+        sleep_mock.assert_called_once_with(1)
