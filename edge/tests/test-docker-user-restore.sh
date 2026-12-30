@@ -8,6 +8,7 @@ TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 mkdir -p "$TMP/bin" "$TMP/state"
 export STUB_LOG="$TMP/calls.log"
+export STUB_LOOKUPS="$TMP/lookups"
 export STUB_RULES="$TMP/full-rules.v4"
 cat > "$STUB_RULES" <<'RULES'
 *raw
@@ -30,6 +31,12 @@ export STUB_RULES
 cat > "$TMP/bin/iptables" <<'STUB'
 #!/usr/bin/env bash
 printf 'iptables %s\n' "$*" >> "$STUB_LOG"
+# STUB_CHAIN_AFTER=n: the chain is missing for the first n lookups.
+if [[ "$*" == *'-L DOCKER-USER'* ]]; then
+  n="$(cat "$STUB_LOOKUPS" 2>/dev/null || echo 0)"
+  echo $((n + 1)) > "$STUB_LOOKUPS"
+  (( n >= ${STUB_CHAIN_AFTER:-0} )) || exit 1
+fi
 STUB
 cat > "$TMP/bin/ip6tables" <<'STUB'
 #!/usr/bin/env bash
@@ -87,3 +94,24 @@ grep -q '^iptables-restore --noflush$' "$STUB_LOG"
 grep -q '^\*filter$' "$STUB_LOG"
 ! grep -q '^\*nat$' "$STUB_LOG"
 echo 'PASS: apply persists only DOCKER-USER and restore uses --noflush'
+
+# Docker creates the chain late: restore waits, then restores.
+: > "$STUB_LOG"; echo 0 > "$STUB_LOOKUPS"
+PATH="$TMP/bin:$PATH" EDGE_DOCKER_USER_STATE_DIR="$TMP/state" STUB_CHAIN_AFTER=30 \
+  bash "$SCRIPT" restore > "$TMP/late.out"
+[[ "$(cat "$STUB_LOOKUPS")" == 31 ]]
+grep -q '^iptables-restore --noflush$' "$STUB_LOG"
+echo 'PASS: restore waits for a late DOCKER-USER chain'
+
+# The chain never appears: fail with a clear error and change nothing.
+: > "$STUB_LOG"; echo 0 > "$STUB_LOOKUPS"
+if PATH="$TMP/bin:$PATH" EDGE_DOCKER_USER_STATE_DIR="$TMP/state" \
+  EDGE_DOCKER_USER_WAIT_SECONDS=3 STUB_CHAIN_AFTER=999 \
+  bash "$SCRIPT" restore > "$TMP/never.out" 2>&1; then
+  echo 'expected restore to fail without a DOCKER-USER chain' >&2
+  exit 1
+fi
+grep -q 'no DOCKER-USER chain after 3s' "$TMP/never.out"
+! grep -q -- '-F DOCKER-USER' "$STUB_LOG"
+! grep -q 'iptables-restore' "$STUB_LOG"
+echo 'PASS: restore fails loudly when the chain never appears'

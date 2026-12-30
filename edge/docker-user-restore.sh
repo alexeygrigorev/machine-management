@@ -11,6 +11,7 @@ set -euo pipefail
 # ctorigdstport-8000 matched immediately.
 ADMIN_PORTS="8000 6001 6002 9101"
 PUBLIC_WEB_PORTS="80 443"
+CHAIN_WAIT_SECONDS="${EDGE_DOCKER_USER_WAIT_SECONDS:-120}"
 STATE_DIR="${EDGE_DOCKER_USER_STATE_DIR:-/etc}"
 RULES_V4="${EDGE_DOCKER_USER_RULES_V4:-${STATE_DIR}/edge-docker-user-rules.v4}"
 RULES_V6="${EDGE_DOCKER_USER_RULES_V6:-${STATE_DIR}/edge-docker-user-rules.v6}"
@@ -29,9 +30,25 @@ save_docker_user_chain() {
   mv -f "$tmp" "$output"
 }
 
+# At boot docker.service can report started before dockerd has created its
+# chains (contabo-b, 2026-12-30: a fixed 5 s sleep was too short and the
+# default deny stayed missing). Wait for the chain itself, then fail loudly.
+wait_for_docker_user_chain() {
+  local firewall_command="$1" waited=0
+  until "$firewall_command" -w 5 -n -L DOCKER-USER >/dev/null 2>&1; do
+    if (( waited >= CHAIN_WAIT_SECONDS )); then
+      echo "ERROR: $firewall_command has no DOCKER-USER chain after ${CHAIN_WAIT_SECONDS}s" >&2
+      return 1
+    fi
+    sleep 1
+    waited=$((waited + 1))
+  done
+}
+
 restore_docker_user_chain() {
   local firewall_command="$1" restore_command="$2" rules_file="$3"
   [[ -s "$rules_file" ]] || { echo "ERROR: missing DOCKER-USER rules: $rules_file" >&2; return 1; }
+  wait_for_docker_user_chain "$firewall_command"
   "$firewall_command" -F DOCKER-USER
   "$restore_command" --noflush < "$rules_file"
 }
@@ -100,9 +117,8 @@ case "${1:-apply}" in
     echo "OK: DOCKER-USER allowlist applied; only DOCKER-USER chain persisted"
     ;;
   restore)
-    # Docker recreates its chains before this service runs. Flush and restore
-    # only DOCKER-USER so the current Docker NAT/filter rules remain intact.
-    sleep 5
+    # Flush and restore only DOCKER-USER, once Docker has created it, so the
+    # current Docker NAT/filter rules remain intact.
     restore_docker_user_chain iptables iptables-restore "$RULES_V4"
     if [[ -s "$RULES_V6" ]] && command -v ip6tables >/dev/null && command -v ip6tables-restore >/dev/null; then
       restore_docker_user_chain ip6tables ip6tables-restore "$RULES_V6"
