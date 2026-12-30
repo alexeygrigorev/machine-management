@@ -258,6 +258,38 @@ Enable only on contabo-a (`CHECK_WEBSITE_WORKER=1` in
 `bash monitors/tests/test-website-worker-check.sh` (mocked Docker health
 transitions, dedupe, recovery, no secrets, no restart attempts).
 
+## Dapier (`CHECK_DAPIER=1`)
+
+Dapier delivers the mail for `dev@dtcdev.click`. While it is stopped, every alert to that
+address waits in its SQS queue, for up to 4 days. So its checks have two ways out.
+
+On the Dapier host, `coolify-healthcheck.sh` reads the Compose project `dapier`:
+
+| Check | Fails when | Mail |
+|---|---|---|
+| `dapier-services` | a service in `DAPIER_SERVICES` is absent, stopped or unhealthy | incident `dapier` |
+| `dapier-alarms` | `alarms --once` in `dapier-alarms` reports an old or long queue, a silent job runner, missed schedules or no mail for 12 hours, or cannot run | incident `dapier` |
+| `dapier-events` | the same command reports dead letters, worker errors, failed jobs, refused mail or Telegram | incident `dapier-events`, one mail, no repeats. Dapier mails each new event itself |
+| `http-dapier`, `content-dapier_health` | the public `/health` fails | incident `dapier` |
+
+The first three page if the failure is still there in the next run. A deploy recreates containers.
+Nothing is restarted. The run ends with the log line `DAPIER_STATUS OK` or the names of failing checks.
+
+The dead-man on Hetzner has the on-call inbox on its own disk. With `DEADMAN_DIRECT_CMD` set
+it gives these texts to `oncall-send`, in addition to the mail:
+
+- alerts of the incidents `dapier` and `contabo` (a host is unreachable),
+- every other alert while the public Dapier check fails,
+- a failing `DAPIER_STATUS` on `DEADMAN_DAPIER_HOST`. The host has mailed that already, so there is no second mail.
+
+Not covered: alerts of Alertmanager and of other hosts wait until Dapier is back. If Hetzner is
+down too, nothing reaches the on-call session.
+
+`dataops-v1-*` CloudWatch alarms use Dapier's SNS topic `dapier-AlarmTopic-*` and its function
+`dapier-AlarmNotifyFunction-*`. Both must stay until DataOps has another topic.
+
+Test: `bash monitors/tests/test-dapier-checks.sh`.
+
 ## Website database target (2026-12-24)
 
 On 2026-12-15 18:58 UTC the production PgBouncer on contabo-a was recreated by a host-side

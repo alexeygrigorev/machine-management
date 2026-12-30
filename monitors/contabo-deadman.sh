@@ -128,6 +128,15 @@ ALERT_FROM="${ALERT_FROM:-alerts@dtcdev.click}"
 ALERT_FROM_NAME="${ALERT_FROM_NAME:-DTC Alerts}"
 ALERT_MSMTP_ACCOUNT="${ALERT_MSMTP_ACCOUNT:-alerts}"
 ALERT_REPEAT_MIN="${ALERT_REPEAT_MIN:-60}"
+# Mail to dev@ is delivered by Dapier. While Dapier or its host is down, a page about it
+# waits in SQS (up to 4 days). So those pages are also given straight to the on-call
+# inbox on this machine. Empty = off. The command reads the text on stdin, for example
+#   DEADMAN_DIRECT_CMD="env PATH=/home/alexey/.local/bin:/home/alexey/bin:/usr/bin:/bin /home/alexey/bin/oncall-send -"
+# oncall-send exits with 0 or 2 once the text is saved.
+DEADMAN_DIRECT_CMD="${DEADMAN_DIRECT_CMD:-}"
+DEADMAN_DIRECT_SERVICES="${DEADMAN_DIRECT_SERVICES:-dapier contabo}"
+# Host whose healthcheck log has DAPIER_STATUS lines (CHECK_DAPIER=1 there). Empty = off.
+DEADMAN_DAPIER_HOST="${DEADMAN_DAPIER_HOST:-}"
 DIGEST_SCRIPT="${DIGEST_SCRIPT:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/ops-daily-digest.sh}"
 
 strip_personal_recipients() {
@@ -204,6 +213,44 @@ DEADMAN_NODE_BAD=0
 # shellcheck source=incident-gate.sh
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/incident-gate.sh"
 
+direct_send() {
+  # $1=key $2=text. A text that could not be saved is tried again on the next run.
+  [[ -n "$DEADMAN_DIRECT_CMD" ]] || return 0
+  local waiting="${STATE_DIR}/direct-${1}.waiting" rc=0
+  # shellcheck disable=SC2086
+  printf '%s\n' "$2" | SENDER=contabo-deadman OPS_INBOX_QUEUE_ONLY=1 \
+    timeout 30 $DEADMAN_DIRECT_CMD >/dev/null 2>&1 9>&- || rc=$?
+  if [[ "$rc" == 0 || "$rc" == 2 ]]; then
+    rm -f -- "$waiting"
+    log "DIRECT check=${1}: saved to the on-call inbox"
+  else
+    printf '%s\n' "$2" > "$waiting"
+    log "FAIL check=direct-${1}: on-call inbox not reached (rc=${rc}); retrying next run"
+    FAILED=1
+  fi
+}
+
+direct_retry() {
+  local f key
+  for f in "$STATE_DIR"/direct-*.waiting; do
+    [[ -f "$f" ]] || continue
+    key="${f##*/direct-}"
+    direct_send "${key%.waiting}" "$(cat "$f")"
+  done
+}
+
+direct_wanted() {
+  # $1=check. Pages about Dapier and the host nodes, and every page while Dapier fails.
+  local svc STATUS=OK LAST_ALERT FAIL_SINCE
+  svc="$(incident_service "${1#svc-}")"
+  [[ "$1" != latency-* && "$1" != misconfig-* ]] || return 1
+  [[ " $DEADMAN_DIRECT_SERVICES " != *" $svc "* ]] || return 0
+  if [[ "$1" == drill-forced ]]; then [[ "${DEADMAN_DIRECT_DRILL:-0}" == 1 ]]; return; fi
+  # shellcheck disable=SC1090
+  [[ ! -f "$STATE_DIR/ext-dapier_health.state" ]] || source "$STATE_DIR/ext-dapier_health.state"
+  [[ "$STATUS" != OK ]]
+}
+
 send_alert() {
   # $1=check-name $2=subject-suffix $3=body [$4=optional to-csv override]
   # Drill path passes ALERT_OPS_TO so FORCE_FAIL never pages alexey@ (t1273u).
@@ -271,6 +318,12 @@ ${body}"
     elif [[ "$gated" == 1 ]]; then
       full_subject="[OUTAGE] ${full_subject}"
     fi
+  fi
+  # Before the mail, so that a failed mail cannot stop it.
+  if [[ -n "$DEADMAN_DIRECT_CMD" ]] && direct_wanted "$name"; then
+    direct_send "$name" "${full_subject}
+Direct copy from $(hostname -s), not through Dapier. The mail to dev@ is the same alert and can arrive late.
+${body}"
   fi
   local sent="no"
   local to_csv
@@ -438,6 +491,39 @@ check_node() {
   fi
   log "OK check=${name}: reachable, checks fresh (completed run age ${age}s, last='${last_line:0:100}')"
   mark_ok "$name"
+}
+
+check_dapier_host() {
+  # The Dapier host mails its own findings to dev@. That mail needs Dapier, so this passes
+  # the finding to the on-call inbox. No second mail. One text per incident and one at its end.
+  local svc=dapier-onhost out line at epoch detail="" verdict
+  out="$(timeout "$DEADMAN_SSH_TIMEOUT" ssh -o BatchMode=yes -o ConnectTimeout="$DEADMAN_SSH_TIMEOUT" "$DEADMAN_DAPIER_HOST" \
+    "tail -n 2000 '$DEADMAN_REMOTE_LOG' 2>/dev/null | grep ' DAPIER_STATUS ' | tail -n 1" 2>/dev/null)" || out=""
+  if [[ "$DEADMAN_NODE_BAD" -gt 0 && -z "$out" ]]; then
+    log "SKIP check=${svc}: ${DEADMAN_DAPIER_HOST} is not readable; the node check reports that"
+    return
+  fi
+  line="${out##*$'\n'}"; at="${line%% *}"
+  epoch="$(date -d "${at:-invalid}" +%s 2>/dev/null || echo 0)"
+  if (( $(date +%s) - epoch > DEADMAN_MAX_LOG_AGE_SEC )); then
+    detail="no Dapier status in ${DEADMAN_REMOTE_LOG} for ${DEADMAN_MAX_LOG_AGE_SEC}s"
+  elif [[ "$line" != *" DAPIER_STATUS OK" ]]; then
+    detail="failing: ${line#* DAPIER_STATUS }"
+  fi
+  if [[ -z "$detail" ]]; then
+    log "OK check=${svc}: ${line}"
+    verdict="$(incident_green "$svc" "$svc")"
+    [[ "$verdict" != recover ]] || direct_send "$svc" "[contabo-deadman] RECOVERED (${svc})
+Dapier checks on ${DEADMAN_DAPIER_HOST} have been green for $(( INCIDENT_GREEN_SEC / 60 )) min."
+    return
+  fi
+  FAILED=1
+  verdict="$(incident_fail "$svc" "$svc" "$detail")"
+  log "FAIL check=${svc}: ${detail} (${verdict%% *})"
+  [[ "$verdict" != hold ]] || return 0
+  direct_send "$svc" "[contabo-deadman] ${verdict%% *}: FAIL (${svc})
+Direct copy from $(hostname -s), not through Dapier. Dapier on ${DEADMAN_DAPIER_HOST}: ${detail}.
+Details: grep check=dapier ${DEADMAN_REMOTE_LOG} on that host. While Dapier is down, mail to dev@ waits."
 }
 
 check_url() {
@@ -708,6 +794,9 @@ retire_unlisted_nodes
 for host in $DEADMAN_HOSTS; do
   check_node "$host"
 done
+
+direct_retry
+if [[ -n "$DEADMAN_DAPIER_HOST" ]]; then check_dapier_host; fi
 
 if [[ -n "${DEADMAN_URLS:-}" ]]; then
   # shellcheck disable=SC2086

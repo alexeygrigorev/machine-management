@@ -56,6 +56,10 @@ incident_service() {
     aishl*|aisl*) echo aisl ;;
     website*) echo website ;;
     dataops_mcp_discovery) echo dataops_health ;; # keep the existing DataOps incident key
+    # One-off events (dead letters, failed jobs) stay out of the outage incident:
+    # they can last for days and would hold it open.
+    dapier-events*) echo dapier-events ;;
+    dapier*) echo dapier ;;
     *) echo "$n" ;;
   esac
 }

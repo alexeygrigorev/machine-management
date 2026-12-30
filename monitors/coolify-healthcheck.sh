@@ -163,6 +163,12 @@ SKIP_DISK_CHECK="${SKIP_DISK_CHECK:-0}"
 # `docker start/restart/rm/exec` — recovery stays a supported Coolify
 # redeploy / fenced rollout after the dev@ page.
 CHECK_WEBSITE_WORKER="${CHECK_WEBSITE_WORKER:-0}"
+# Dapier's Compose services. Set CHECK_DAPIER=1 only on the host that runs them.
+CHECK_DAPIER="${CHECK_DAPIER:-0}"
+DAPIER_PROJECT="${DAPIER_PROJECT:-dapier}"
+DAPIER_SERVICES="${DAPIER_SERVICES:-dapier-api dapier-worker dapier-dropbox dapier-worker-calls dapier-render-worker dapier-render-box dapier-scheduler dapier-jobs dapier-alarms dapier-bridge-events dapier-bridge-render dapier-bridge-dropbox}"
+# A deploy recreates containers, so a failure must last into the next 5-minute run.
+DAPIER_CONFIRM_SEC="${DAPIER_CONFIRM_SEC:-240}"
 WEBSITE_WORKER_LABEL="${WEBSITE_WORKER_LABEL:-website-production-worker}"
 WEBSITE_WORKER_CONTAINER="${WEBSITE_WORKER_CONTAINER:-}"
 # A `starting` health during a fresh recreate is a deploy, not an outage.
@@ -477,7 +483,7 @@ send_alert() {
     fi
     local svc verdict
     svc="$(incident_service "$name")"
-    if [[ "$website_backup" == 1 ]]; then
+    if [[ "$website_backup" == 1 || "$name" == dapier-events ]]; then
       verdict="$(incident_fail "$svc" "$name" "$body" once)"
     else
       verdict="$(incident_fail "$svc" "$name" "$body")"
@@ -1484,6 +1490,88 @@ check_website_worker() {
   FAILED=1; return
 }
 
+# ---- Dapier (CHECK_DAPIER=1) ----
+# Dapier delivers the mail for dev@, so its own alarms cannot be delivered while it is
+# stopped. These checks run outside it. The mail they send has the same problem, so the
+# last line, DAPIER_STATUS, is read by the off-host dead-man, which tells the on-call
+# inbox directly (contabo-deadman.sh, DEADMAN_DAPIER_HOST).
+# Read-only: docker ps, inspect, and `alarms --once`, which mails nothing.
+DAPIER_BROKEN=""
+
+dapier_result() {
+  # $1=check $2=problem, empty when green
+  local name="$1" problem="$2" first=0 marker="${STATE_DIR}/${1}.first-fail"
+  if [[ -z "$problem" ]]; then
+    rm -f -- "$marker"
+    log "OK check=${name}"
+    mark_ok "$name"; return
+  fi
+  [[ ! -f "$marker" ]] || read -r first < "$marker" || true
+  [[ "$first" =~ ^[1-9][0-9]*$ ]] || { first="$NOW"; printf '%s\n' "$first" > "$marker"; }
+  if (( NOW - first < DAPIER_CONFIRM_SEC )); then
+    log "WARN check=${name}: ${problem} (pages if it lasts ${DAPIER_CONFIRM_SEC}s)"
+    return
+  fi
+  log "FAIL check=${name}: ${problem}"
+  [[ "$name" == dapier-events ]] || DAPIER_BROKEN="${DAPIER_BROKEN:+$DAPIER_BROKEN }${name}"
+  send_alert "$name" "FAIL" "${problem}
+Host $(hostname). This monitor changes nothing. Dapier delivers mail for dev@, so this mail can be late."
+  FAILED=1
+}
+
+dapier_containers() { # $1=service -> "id" lines, running or not
+  docker ps -a --filter "label=com.docker.compose.project=${DAPIER_PROJECT}" \
+    --filter "label=com.docker.compose.service=$1" --filter "label=com.docker.compose.oneoff=False" \
+    --format '{{.ID}}' 2>/dev/null
+}
+
+check_dapier() {
+  [[ "$CHECK_DAPIER" == 1 ]] || return 0
+  local service id ids status health bad="" alarms_id="" good
+  for service in $DAPIER_SERVICES; do
+    if ! ids="$(dapier_containers "$service")"; then bad="docker does not answer"; break; fi
+    good=0 status=absent health=none
+    for id in $ids; do
+      IFS='|' read -r status health < <(docker inspect -f \
+        '{{.State.Status}}|{{with .State.Health}}{{.Status}}{{else}}none{{end}}' "$id" 2>/dev/null) || true
+      if [[ "$status" == running && "$health" != unhealthy ]]; then
+        good=1
+        [[ "$service" != dapier-alarms ]] || alarms_id="$id"
+      fi
+    done
+    [[ "$good" == 1 ]] || bad="${bad:+$bad, }${service} (${status:-unknown}, health ${health:-none})"
+  done
+  dapier_result dapier-services "${bad:+Dapier services not running: ${bad}.}"
+
+  # Exit code 0: nothing is wrong. 1 with "name: reason" lines: active alarms.
+  local out="" rc=0 line lasting="" events=""
+  if [[ -z "$alarms_id" ]]; then
+    lasting="Dapier alarm check cannot run: no dapier-alarms container."
+  else
+    out="$(timeout 40 docker exec "$alarms_id" python -m src.dapier.postgres.alarms --once 2>/dev/null)" || rc=$?
+    if [[ "$rc" == 1 ]]; then
+      while IFS= read -r line; do
+        [[ "$line" =~ ^[A-Za-z0-9-]+:\  ]] || continue
+        line="$(printf '%s' "$line" | tr -d '[:cntrl:]' | cut -c1-300)"
+        case "${line%%:*}" in
+          # Dapier mails each of these itself, once per event. This is the second line.
+          *-dead-letters|*-worker-errors|failed-jobs|email-refused|telegram-webhook)
+            events="${events:+$events }${line}" ;;
+          *) lasting="${lasting:+$lasting }${line}" ;;
+        esac
+      done <<< "$out"
+      [[ -n "$lasting$events" ]] || lasting="Dapier alarm check failed: exit code 1 without a reason."
+    elif [[ "$rc" != 0 ]]; then
+      lasting="Dapier alarm check failed: exit code ${rc} (2: database, 124: timeout)."
+    fi
+    [[ -z "$lasting" || "$lasting" == "Dapier alarm check"* ]] || lasting="Dapier alarms active: ${lasting}"
+  fi
+  dapier_result dapier-alarms "$lasting"
+  # An unreadable check says nothing about events. Keep their state.
+  [[ -z "$alarms_id" || "$rc" -gt 1 ]] || dapier_result dapier-events "${events:+Dapier events: ${events}}"
+  log "DAPIER_STATUS ${DAPIER_BROKEN:-OK}"
+}
+
 # ---- website database target guard (fix-website-stale-pooler, 2026-12-24) ----
 # 2026-12-15 18:58 UTC the production PgBouncer was recreated from a stale
 # on-disk Coolify .env (PGB_UPSTREAM_HOST=10.100.0.2, the retired primary on
@@ -1704,6 +1792,9 @@ check_created_containers
 # Enable only on the worker host (contabo-a: CHECK_WEBSITE_WORKER=1).
 check_website_worker
 
+# Dapier services, queues and clock jobs: enable only on the Dapier host.
+check_dapier
+
 # Website database target guard: enable only on the website host
 # (contabo-c: WEBSITE_DB_PRIMARY=pg-website).
 check_website_db_target
@@ -1815,6 +1906,9 @@ prune_stale_checks() {
   valid_checks["cmp-callbacks"]=1
   valid_checks["website-worker"]=1
   valid_checks["website-db-target"]=1
+  if [[ "$CHECK_DAPIER" == 1 ]]; then
+    valid_checks["dapier-services"]=1 valid_checks["dapier-alarms"]=1 valid_checks["dapier-events"]=1
+  fi
   local sc
   for sc in ${STANDBY_CHECKS:-}; do valid_checks["pgstandby-${sc%%=*}"]=1; done
   for sc in ${SLOT_CHECKS:-}; do valid_checks["pgslot-${sc%%:*}"]=1; done
