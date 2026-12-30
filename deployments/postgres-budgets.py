@@ -10,8 +10,22 @@ import subprocess
 import urllib.request
 
 DATABASES = ('mqimefrti7ratmaliirnikov', 'ekm57uezdngrrscn0aqzidr8')
-LIMIT = 8 * 1024**3
-FIELDS = {'limits_memory': '8g', 'limits_memory_swap': '8g', 'limits_cpu_shares': 4096}
+GIB = 1024**3
+# Audited per-database budgets. pg-relay runs 12 GiB memory / 16 GiB
+# memory+swap: the 8 GiB ceiling OOM-killed a backend on 2026-12-13
+# (docs/pg-relay-oom-2026-12-13.md) and the runtime was raised to
+# 12 GiB on 2026-12-21 without persisting it in Coolify. pg-shared
+# stays at the original audited 8 GiB / 8 GiB (no swap).
+LIMITS = {
+    'mqimefrti7ratmaliirnikov': {
+        'memory': 12 * GIB, 'memory_swap': 16 * GIB,
+        'fields': {'limits_memory': '12g', 'limits_memory_swap': '16g', 'limits_cpu_shares': 4096},
+    },
+    'ekm57uezdngrrscn0aqzidr8': {
+        'memory': 8 * GIB, 'memory_swap': 8 * GIB,
+        'fields': {'limits_memory': '8g', 'limits_memory_swap': '8g', 'limits_cpu_shares': 4096},
+    },
+}
 
 
 def memory_bytes(raw):
@@ -21,6 +35,21 @@ def memory_bytes(raw):
     return float(match[1]) * 1024 ** ('B', 'KiB', 'MiB', 'GiB', 'TiB').index(match[2])
 
 
+def cgroup_noncache_bytes(stat_text):
+    """Anon + shmem from cgroup v2 memory.stat: the memory Postgres cannot
+    reclaim. File page cache is deliberately excluded — at steady state it
+    fills whatever limit exists, so docker-stats MemUsage (cache included)
+    always reads ~the limit and cannot gate headroom."""
+    values = {}
+    for line in stat_text.splitlines():
+        key, _, raw = line.partition(' ')
+        if key in ('anon', 'shmem'):
+            values[key] = int(raw)
+    if set(values) != {'anon', 'shmem'}:
+        raise ValueError('Unrecognized cgroup memory.stat')
+    return values['anon'] + values['shmem']
+
+
 def validate(database, container, usage):
     if database.get('database_type') != 'standalone-postgresql' or database.get('uuid') not in DATABASES:
         raise ValueError('Unexpected database identity/type')
@@ -28,7 +57,8 @@ def validate(database, container, usage):
         raise ValueError('Unexpected runtime identity/image')
     if not container['State']['Running'] or container['State'].get('Health', {}).get('Status') != 'healthy':
         raise ValueError('Database is not healthy; do not change budgets')
-    if usage > LIMIT / 2 or container['HostConfig']['Memory'] > LIMIT:
+    limit = LIMITS[database['uuid']]['memory']
+    if usage > limit / 2 or container['HostConfig']['Memory'] > limit:
         raise ValueError('Insufficient memory headroom or existing higher limit; review sizing')
 
 
@@ -54,13 +84,16 @@ def main():
             return json.load(response)
 
     for identity in DATABASES:
+        budget = LIMITS[identity]
+        fields = budget['fields']
         database = api(identity)
         container = json.loads(remote('inspect', identity))[0]
-        usage = memory_bytes(remote('stats', '--no-stream', '--format', "'{{.MemUsage}}'", identity).split('/')[0])
+        usage = cgroup_noncache_bytes(remote('exec', identity, 'cat', '/sys/fs/cgroup/memory.stat'))
         validate(database, container, usage)
-        before_api = {key: database[key] for key in FIELDS}
+        before_api = {key: database[key] for key in fields}
         before_runtime = {key: container['HostConfig'][key] for key in ('Memory', 'MemorySwap', 'CpuShares')}
-        print(f'{identity}: healthy, working memory {usage / 1024**3:.2f}GiB; target 8GiB / CPU weight 4096', flush=True)
+        print(f"{identity}: healthy, non-cache (anon+shmem) memory {usage / GIB:.2f}GiB; "
+              f"target {budget['memory'] // GIB}GiB / swap total {budget['memory_swap'] // GIB}GiB / CPU weight 4096", flush=True)
         if not args.apply:
             continue
         args.backup_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -70,13 +103,14 @@ def main():
         with os.fdopen(fd, 'w') as stream:
             json.dump({'identity': identity, 'api': before_api, 'runtime': before_runtime}, stream)
         try:
-            api(identity, {**FIELDS, 'instant_deploy': False})
-            if any(api(identity).get(key) != value for key, value in FIELDS.items()):
+            api(identity, {**fields, 'instant_deploy': False})
+            if any(api(identity).get(key) != value for key, value in fields.items()):
                 raise RuntimeError('Persisted database limits did not match')
-            remote('update', '--memory', '8g', '--memory-swap', '8g', '--cpu-shares', '4096', identity)
+            remote('update', '--memory', fields['limits_memory'], '--memory-swap', fields['limits_memory_swap'],
+                   '--cpu-shares', '4096', identity)
             current = json.loads(remote('inspect', identity))[0]
             if any(current['HostConfig'][key] != value for key, value in
-                   {'Memory': LIMIT, 'MemorySwap': LIMIT, 'CpuShares': 4096}.items()):
+                   {'Memory': budget['memory'], 'MemorySwap': budget['memory_swap'], 'CpuShares': 4096}.items()):
                 raise RuntimeError('Runtime limits did not match')
             if current['State']['StartedAt'] != container['State']['StartedAt'] or current['RestartCount'] != container['RestartCount']:
                 raise RuntimeError('Database lifecycle changed during apply')

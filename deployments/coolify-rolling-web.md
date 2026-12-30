@@ -610,14 +610,19 @@ sanitized direct-SES follower notification. Existing credentials remain private.
 
 `postgres-budgets.py --token-file <private-token> --backup-dir <private-dir>`
 plans limits for the two production PostgreSQL 16 containers on contabo-b.
-Add `--apply` to persist 8 GiB memory/memory+swap ceilings and CPU shares 4096
-in Coolify, then update the running cgroups without restarting PostgreSQL.
-The tool refuses unhealthy/unexpected containers, usage above 4 GiB, or an
-existing limit above 8 GiB. It snapshots only budget settings (no credentials)
+Add `--apply` to persist pg-relay at 12 GiB memory / 16 GiB memory+swap and
+pg-shared at 8 GiB / 8 GiB, CPU shares 4096, in Coolify, then update the
+running cgroups without restarting PostgreSQL. The tool refuses
+unhealthy/unexpected containers, non-cache memory (cgroup `anon`+`shmem`)
+above half the container's limit, or an existing limit above the audited
+limit. File page cache is excluded on purpose: the 19 GiB relay database
+fills any limit with reclaimable cache, so cache-inclusive usage cannot
+gate headroom. It snapshots only budget settings (no credentials)
 and restores those settings on apply/verification failure. Run it through the
 existing local API tunnel and verify database health, public routes and alerts
 before proceeding to any other host. This does not size other services or add
-host swap.
+host swap. Background and the 2026-12-13 OOM kill behind the pg-relay raise:
+[`docs/pg-relay-oom-2026-12-13.md`](../docs/pg-relay-oom-2026-12-13.md).
 
 For CMP poller upgrades, set `POLLER_HOME=/home/alexey` when invoking the
 installer from an engine with an isolated home. `CMP_REVISION` may pin a merged
