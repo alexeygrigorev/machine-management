@@ -59,6 +59,7 @@ incident_service() {
     # One-off events (dead letters, failed jobs) stay out of the outage incident:
     # they can last for days and would hold it open.
     dapier-events*) echo dapier-events ;;
+    dapier-certificates*) echo dapier-certificates ;;
     dapier*) echo dapier ;;
     *) echo "$n" ;;
   esac

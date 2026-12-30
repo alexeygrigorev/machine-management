@@ -54,7 +54,7 @@ printf '#!/usr/bin/env bash\nexit 1\n' > "$TMP/bin/datamailer"; chmod +x "$TMP/b
 export MAIL="$TMP/mail" INBOX="$TMP/inbox/text" FORBIDDEN="$TMP/forbidden"
 : > "$MAIL"; : > "$INBOX"; : > "$FORBIDDEN"
 printf '%s\n' SKIP_PG_SHARED=1 SKIP_PG_RELAY=1 SKIP_DISK_CHECK=1 SKIP_BACKUP_CHECKS=1 SKIP_CREATED_CHECK=1 \
-  ALERT_TO=dev@example.invalid CHECK_DAPIER=1 > "$TMP/env"
+  ALERT_TO=dev@example.invalid CHECK_DAPIER=1 "DAPIER_CERTIFICATES='$TMP/certs/*/aws.crt'" > "$TMP/env"
 
 host() { # host <state> [VAR=value ...]
   local state="$TMP/$1"; shift; mkdir -p "$state"
@@ -64,8 +64,14 @@ host() { # host <state> [VAR=value ...]
 }
 later() { local f; for f in "$TMP/$1"/*.first-fail; do [[ ! -f "$f" ]] || echo 1000 > "$f"; done; }
 
+certificate() { # certificate <service> <days>
+  mkdir -p "$TMP/certs/$1"
+  openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days "$2" -subj /CN=x -keyout /dev/null -out "$TMP/certs/$1/aws.crt" 2>/dev/null
+}
+certificate api 90; certificate worker 46
+
 host a
-if [[ $RC == 0 ]] && has 'OK check=dapier-services' && has 'OK check=dapier-events' && has 'DAPIER_STATUS OK' && has ALL_OK; then pass "H1 all green"; else fail H1; fi
+if [[ $RC == 0 ]] && has 'OK check=dapier-services' && has 'OK check=dapier-events' && has 'OK check=dapier-certificates' && has 'DAPIER_STATUS OK' && has ALL_OK; then pass "H1 all green"; else fail H1; fi
 
 host b DOWN=dapier-worker
 if [[ $RC == 0 ]] && has 'WARN check=dapier-services' && has 'DAPIER_STATUS OK' && [[ "$(mails)" == 0 ]]; then pass "H2 one bad run (a deploy) does not page"; else fail H2; fi
@@ -102,6 +108,12 @@ if [[ "$(mails)" == 1 ]]; then pass "H11 no hourly repeats for them"; else fail 
 host f ALARMS_RC=1 ALARMS="$E" GONE=dapier-api; later f; host f ALARMS_RC=1 ALARMS="$E" GONE=dapier-api
 if [[ "$(mails)" == 2 ]]; then pass "H12 and they do not hide an outage"; else fail H12; fi
 if [[ ! -s "$FORBIDDEN" ]]; then pass "H13 no changing docker call"; else fail H13; fi
+: > "$MAIL"
+certificate worker 29; host g; later g; host g; host g
+if has 'within 30 days: worker.' && has 'DAPIER_STATUS OK' && [[ "$(mails)" == 1 && -f "$TMP/g/svc-dapier-certificates.incident" && ! -f "$TMP/g/svc-dapier.incident" ]]; then pass "H15 a certificate near its end pages once, not as an outage"; else fail H15; fi
+rm -r "$TMP/certs"; host h; later h; host h
+if has 'none found'; then pass "H16 missing certificates are not read as green"; else fail H16; fi
+certificate api 90
 sed -i 's/CHECK_DAPIER=1/CHECK_DAPIER=0/' "$TMP/env"; host off
 if ! has check=dapier && ! has DAPIER_STATUS; then pass "H14 off unless CHECK_DAPIER=1"; else fail H14; fi
 

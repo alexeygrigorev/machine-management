@@ -169,6 +169,10 @@ DAPIER_PROJECT="${DAPIER_PROJECT:-dapier}"
 DAPIER_SERVICES="${DAPIER_SERVICES:-dapier-api dapier-worker dapier-dropbox dapier-worker-calls dapier-render-worker dapier-render-box dapier-scheduler dapier-jobs dapier-alarms dapier-bridge-events dapier-bridge-render dapier-bridge-dropbox}"
 # A deploy recreates containers, so a failure must last into the next 5-minute run.
 DAPIER_CONFIRM_SEC="${DAPIER_CONFIRM_SEC:-240}"
+# The services' certificates for AWS. A daily job on Hetzner renews them 45 days before they
+# end, so fewer than 30 days means that it has failed for two weeks. Empty: no check.
+DAPIER_CERTIFICATES="${DAPIER_CERTIFICATES-/opt/dapier-host/secrets/*/aws.crt}"
+DAPIER_CERTIFICATE_DAYS="${DAPIER_CERTIFICATE_DAYS:-30}"
 WEBSITE_WORKER_LABEL="${WEBSITE_WORKER_LABEL:-website-production-worker}"
 WEBSITE_WORKER_CONTAINER="${WEBSITE_WORKER_CONTAINER:-}"
 # A `starting` health during a fresh recreate is a deploy, not an outage.
@@ -483,7 +487,7 @@ send_alert() {
     fi
     local svc verdict
     svc="$(incident_service "$name")"
-    if [[ "$website_backup" == 1 || "$name" == dapier-events ]]; then
+    if [[ "$website_backup" == 1 || "$name" == dapier-events || "$name" == dapier-certificates ]]; then
       verdict="$(incident_fail "$svc" "$name" "$body" once)"
     else
       verdict="$(incident_fail "$svc" "$name" "$body")"
@@ -1513,7 +1517,7 @@ dapier_result() {
     return
   fi
   log "FAIL check=${name}: ${problem}"
-  [[ "$name" == dapier-events ]] || DAPIER_BROKEN="${DAPIER_BROKEN:+$DAPIER_BROKEN }${name}"
+  [[ "$name" == dapier-events || "$name" == dapier-certificates ]] || DAPIER_BROKEN="${DAPIER_BROKEN:+$DAPIER_BROKEN }${name}"
   send_alert "$name" "FAIL" "${problem}
 Host $(hostname). This monitor changes nothing. Dapier delivers mail for dev@, so this mail can be late."
   FAILED=1
@@ -1569,6 +1573,19 @@ check_dapier() {
   dapier_result dapier-alarms "$lasting"
   # An unreadable check says nothing about events. Keep their state.
   [[ -z "$alarms_id" || "$rc" -gt 1 ]] || dapier_result dapier-events "${events:+Dapier events: ${events}}"
+
+  local file ending="" found=0
+  # shellcheck disable=SC2086  # A pattern.
+  for file in $DAPIER_CERTIFICATES; do
+    [[ -f "$file" ]] || continue
+    found=1
+    openssl x509 -in "$file" -noout -checkend $(( DAPIER_CERTIFICATE_DAYS * 86400 )) >/dev/null 2>&1 ||
+      ending="${ending:+$ending, }$(basename "$(dirname "$file")")"
+  done
+  if [[ -n "$DAPIER_CERTIFICATES" ]]; then
+    [[ "$found" == 1 ]] || ending="none found"
+    dapier_result dapier-certificates "${ending:+Dapier certificates for AWS end within ${DAPIER_CERTIFICATE_DAYS} days: ${ending}. Without them Dapier loses S3, SES and its queues. Run dapier-renew-certificates.sh on Hetzner, its log is ~/.local/state/dapier-certificates.log.}"
+  fi
   log "DAPIER_STATUS ${DAPIER_BROKEN:-OK}"
 }
 
@@ -1908,6 +1925,7 @@ prune_stale_checks() {
   valid_checks["website-db-target"]=1
   if [[ "$CHECK_DAPIER" == 1 ]]; then
     valid_checks["dapier-services"]=1 valid_checks["dapier-alarms"]=1 valid_checks["dapier-events"]=1
+    valid_checks["dapier-certificates"]=1
   fi
   local sc
   for sc in ${STANDBY_CHECKS:-}; do valid_checks["pgstandby-${sc%%=*}"]=1; done

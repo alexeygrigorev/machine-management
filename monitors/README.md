@@ -270,9 +270,10 @@ On the Dapier host, `coolify-healthcheck.sh` reads the Compose project `dapier`:
 | `dapier-services` | a service in `DAPIER_SERVICES` is absent, stopped or unhealthy | incident `dapier` |
 | `dapier-alarms` | `alarms --once` in `dapier-alarms` reports an old or long queue, a silent job runner, missed schedules or no mail for 12 hours, or cannot run | incident `dapier` |
 | `dapier-events` | the same command reports dead letters, worker errors, failed jobs, refused mail or Telegram | incident `dapier-events`, one mail, no repeats. Dapier mails each new event itself |
+| `dapier-certificates` | a service's certificate for AWS ends within 30 days. A daily job on Hetzner (`dapier-renew-certificates.sh`, from the Dapier repository) renews them 45 days ahead | incident `dapier-certificates`, one mail, no repeats |
 | `http-dapier`, `content-dapier_health` | the public `/health` fails | incident `dapier` |
 
-The first three page if the failure is still there in the next run. A deploy recreates containers.
+The first four page if the failure is still there in the next run. A deploy recreates containers.
 Nothing is restarted. The run ends with the log line `DAPIER_STATUS OK` or the names of failing checks.
 
 The dead-man on Hetzner has the on-call inbox on its own disk. With `DEADMAN_DIRECT_CMD` set

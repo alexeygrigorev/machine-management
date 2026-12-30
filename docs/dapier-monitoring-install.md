@@ -174,3 +174,11 @@ DEADMAN_DIRECT_CMD="env PATH=/home/alexey/.local/bin:/home/alexey/bin:/usr/bin:/
 EOS
 DRILL=1 DEADMAN_FORCE_FAIL=1 CONTABO_DEADMAN_ENV_FILE=/tmp/deadman-drill.env /usr/local/sbin/contabo-deadman.sh
 ```
+
+## Certificates for AWS
+
+The Dapier services sign in to AWS with certificates of 90 days. Cron on Hetzner runs
+`~/bin/dapier-renew-certificates.sh contabo-b ~/.secrets/dapier-host` every day at 04:40 Berlin
+time, with its log in `~/.local/state/dapier-certificates.log`. The script is a copy of
+`deploy/host/renew-certificates.sh` in the Dapier repository. It renews 45 days ahead, and the
+check `dapier-certificates` on contabo-b mails when fewer than 30 days are left.
