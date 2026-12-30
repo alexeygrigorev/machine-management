@@ -320,7 +320,7 @@ ${body}"
     fi
   fi
   # Before the mail, so that a failed mail cannot stop it.
-  if [[ -n "$DEADMAN_DIRECT_CMD" ]] && direct_wanted "$name"; then
+  if [[ -n "${DEADMAN_DIRECT_CMD:-}" ]] && direct_wanted "$name"; then
     direct_send "$name" "${full_subject}
 Direct copy from $(hostname -s), not through Dapier. The mail to dev@ is the same alert and can arrive late.
 ${body}"
