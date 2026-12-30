@@ -43,6 +43,16 @@ bash -n "${MON_DIR}/install-gha-runner-hardening.sh"
 echo "PASS: syntax checks"
 PASS=$((PASS + 1))
 
+# Regression guard (2026-12-30 rc=124 incident): the SSH wall-clock timeout
+# default must stay at 30s; 15s was too tight under Hetzner CPU pressure.
+if grep -q 'SSH_TIMEOUT="${SSH_TIMEOUT:-30}"' "$MON_SCRIPT"; then
+  echo "PASS: SSH_TIMEOUT default is 30s"
+  PASS=$((PASS + 1))
+else
+  echo "FAIL: SSH_TIMEOUT default is not 30s" >&2
+  FAIL=$((FAIL + 1))
+fi
+
 # ---- build stub binaries for monitor tests ----
 STUB_BIN="${TMP}/bin"
 mkdir -p "$STUB_BIN"

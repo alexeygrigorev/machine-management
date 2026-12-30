@@ -65,7 +65,13 @@ RUNNER_BASE_DIR="${RUNNER_BASE_DIR:-/home/gha-runner/runners /home/ciagent/runne
 # enabled slot is still seen.
 RUNNER_UNIT_PATTERNS="${RUNNER_UNIT_PATTERNS:-actions.runner.*.service ci-runner@*.service}"
 RUNNER_SYSTEMD_DIR="${RUNNER_SYSTEMD_DIR:-/etc/systemd/system}"
-SSH_TIMEOUT="${SSH_TIMEOUT:-15}"
+# 30s (raised from 15s after the 2026-12-30 rc=124 incident): the host probe
+# runs under this wall-clock timeout on Hetzner, where CPU pressure (runqueue
+# ~288, 11% idle at 08:00 local) starves the ssh/timeout processes and inflates
+# wall time even though contabo-ci itself was 96% idle. The probe now batches
+# all units into one systemctl show; 30s leaves margin for scheduling delays
+# without masking a truly hung host (cron is every 5m and flock serializes).
+SSH_TIMEOUT="${SSH_TIMEOUT:-30}"
 # ssh attempts per probe when ssh exits 255 (e.g. sshd MaxStartups drop), with
 # linear backoff SSH_RETRY_BASE_SEC * attempt (5 s, 10 s, ... by default).
 SSH_ATTEMPTS="${SSH_ATTEMPTS:-4}"
