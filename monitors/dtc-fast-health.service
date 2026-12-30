@@ -1,0 +1,9 @@
+[Unit]
+Description=Off-Contabo DTC HTTPS readiness checks
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 %h/.local/lib/dtc-fast-health/fast_health.py --deliver
+TimeoutStartSec=45s
+UMask=0077
+NoNewPrivileges=yes

@@ -1,0 +1,10 @@
+[Unit]
+Description=Check DTC readiness externally every 15 seconds
+
+[Timer]
+OnCalendar=*-*-* *:*:00,15,30,45
+AccuracySec=1s
+Unit=dtc-fast-health.service
+
+[Install]
+WantedBy=timers.target
