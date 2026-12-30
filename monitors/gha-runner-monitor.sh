@@ -284,17 +284,38 @@ check_host_systemd_and_disk() {
   for pat in "${unit_pats[@]}"; do
     list_units+="${SYSTEMCTL_BIN} list-unit-files --no-legend '${pat}' | awk '{print \$1}'
 ${SYSTEMCTL_BIN} list-units --all --no-legend --plain '${pat}' | awk '{print \$1}'
-for w in ${RUNNER_SYSTEMD_DIR}/*.wants/${pat}; do if [ -e \"\$w\" ]; then basename \"\$w\"; fi; done
+for w in ${RUNNER_SYSTEMD_DIR}/*.wants/${pat}; do if [ -e \"\$w\" ]; then printf '%s\\n' \"\${w##*/}\"; fi; done
 "
   done
   probe_cmd="set -e
 printf 'DISK_PCT=%s\n' \"\$(${DF_BIN} -P / | awk 'NR==2 {gsub(/%/,\"\",\$5); print \$5}')\"
-{
-${list_units}} | grep -v '@\.service\$' | sort -u | while read -r u; do
-  [ -n \"\$u\" ] || continue
-  st=\"\$(${SYSTEMCTL_BIN} show -p ActiveState,SubState,UnitFileState \"\$u\" | tr '\n' ' ')\"
-  printf 'UNIT %s %s\n' \"\$u\" \"\$st\"
-done"
+units=\$({
+${list_units}} | awk 'NF && !/@\.service\$/' | sort -u)
+[ -n \"\$units\" ] || exit 0
+
+# Preserve literal instance names, including systemd backslash escapes.
+set --
+while IFS= read -r unit; do
+  set -- \"\$@\" \"\$unit\"
+done <<RUNNER_UNITS
+\$units
+RUNNER_UNITS
+
+# One systemctl process for every instance. Keep show outside the formatting
+# pipeline so its failure propagates through SSH as a failed probe.
+status=\$(${SYSTEMCTL_BIN} show -p Id,ActiveState,SubState,UnitFileState -- \"\$@\")
+printf '%s\n' \"\$status\" | awk -F '\n' '
+  BEGIN { RS = \"\" }
+  {
+    unit = active = substate = enabled = \"\"
+    for (i = 1; i <= NF; i++) {
+      if (\$i ~ /^Id=/) unit = substr(\$i, 4)
+      if (\$i ~ /^ActiveState=/) active = \$i
+      if (\$i ~ /^SubState=/) substate = \$i
+      if (\$i ~ /^UnitFileState=/) enabled = \$i
+    }
+    if (unit != \"\") printf \"UNIT %s %s %s %s\\n\", unit, active, substate, enabled
+  }'"
 
   local out rc=0
   out="$(run_on_host "$host" "$probe_cmd" 2>&1)" || rc=$?

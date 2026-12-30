@@ -78,6 +78,7 @@ case "$1" in
     echo "actions.runner.Org-repo.hetzner-r1.service enabled enabled"
     ;;
   show)
+    echo "Id=${@: -1}"
     echo "ActiveState=${STUB_UNIT_ACTIVE:-active}"
     echo "SubState=${STUB_UNIT_SUB:-running}"
     echo "UnitFileState=enabled"
@@ -339,11 +340,18 @@ case "$1" in
     fi
     ;;
   show)
-    if [[ "$*" == *"${STUB_DEAD_UNIT:-none}"* ]]; then
-      printf 'ActiveState=inactive\nSubState=dead\nUnitFileState=enabled\n'
-    else
-      printf 'ActiveState=active\nSubState=running\nUnitFileState=enabled\n'
-    fi
+    [[ -z "${STUB_SHOW_LOG:-}" ]] || printf '%s\n' "$*" >> "$STUB_SHOW_LOG"
+    shift 3  # show, -p, and the property list
+    [[ "$1" != -- ]] || shift
+    for unit in "$@"; do
+      printf 'Id=%s\n' "$unit"
+      if [[ "$unit" == "${STUB_DEAD_UNIT:-none}" ]]; then
+        printf 'ActiveState=inactive\nSubState=dead\nUnitFileState=enabled\n\n'
+      else
+        printf 'ActiveState=active\nSubState=running\nUnitFileState=enabled\n\n'
+      fi
+    done
+    exit "${STUB_SHOW_RC:-0}"
     ;;
   start) echo "STARTED $2" >> "${STUB_RECOVER_LOG}" ;;
 esac
@@ -354,10 +362,12 @@ for slot in hub-1 lms-1 dk-1; do : > "${SDIR}/multi-user.target.wants/ci-runner@
 S5B="${TMP}/s5b"; mkdir -p "$S5B"
 MAIL5B="${TMP}/mail5b.log"; : > "$MAIL5B"
 REC5B="${TMP}/rec5b.log"; : > "$REC5B"
+SHOW5B="${TMP}/show5b.log"; : > "$SHOW5B"
 rc=0
-out="$(STUB_MAIL_LOG="$MAIL5B" STUB_RECOVER_LOG="$REC5B" STUB_DEAD_UNIT=ci-runner@dk-1 \
+out="$(STUB_MAIL_LOG="$MAIL5B" STUB_RECOVER_LOG="$REC5B" STUB_SHOW_LOG="$SHOW5B" STUB_DEAD_UNIT=ci-runner@dk-1.service \
   run_mon "$S5B" SYSTEMCTL_BIN="${STUB_BIN}/systemctl-ci" RUNNER_SYSTEMD_DIR="$SDIR" 2>&1)" || rc=$?
 assert_eq "dead ci-runner slot exits 1" "$rc" "1"
+assert_eq "all three runner slots probed with one systemctl show" "$(wc -l < "$SHOW5B" | tr -d ' ')" "1"
 assert_contains "dead ci-runner slot found via .wants" "$out" "1/3 runner units unhealthy on hetzner"
 assert_contains "dead ci-runner slot alert names unit" "$(cat "$MAIL5B")" "ci-runner@dk-1.service (active=inactive"
 assert_contains "dead ci-runner slot auto-started" "$(cat "$REC5B")" "STARTED ci-runner@dk-1.service"
@@ -367,6 +377,12 @@ out="$(STUB_MAIL_LOG="$MAIL5B" STUB_RECOVER_LOG="$REC5B" \
   run_mon "$S5B" SYSTEMCTL_BIN="${STUB_BIN}/systemctl-ci" RUNNER_SYSTEMD_DIR="$SDIR" 2>&1)" || rc=$?
 assert_eq "all ci-runner slots green exits 0" "$rc" "0"
 assert_contains "all 3 ci-runner slots counted" "$out" "all 3 runner services active/running on hetzner"
+
+rc=0
+out="$(STUB_MAIL_LOG="$MAIL5B" STUB_RECOVER_LOG="$REC5B" STUB_SHOW_RC=1 \
+  run_mon "$S5B" SYSTEMCTL_BIN="${STUB_BIN}/systemctl-ci" RUNNER_SYSTEMD_DIR="$SDIR" 2>&1)" || rc=$?
+assert_eq "failed batch exits 1 even when it printed unit properties" "$rc" "1"
+assert_contains "failed batch alerts for the host probe" "$out" "FAIL check=runner-host-hetzner"
 
 # ---- Test 5c: per-host SSH targets (contabo-ci moved; contabo-obs = old box) ----
 cat > "${STUB_BIN}/ssh-rec" <<'STUB'
