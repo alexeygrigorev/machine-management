@@ -1,0 +1,15 @@
+# DataTalks.Club production edge
+
+On 30 December 2026 at 07:11:56 UTC Route 53 change C0067926KYEQOE1XH28 moved the apex and www to 161.97.85.10. Both A records have TTL 60. The two previous CloudFront AAAA aliases were withdrawn. NS, mail and all other owners stayed unchanged. The production route is IPv4 only.
+
+The file provider on contabo-c watches /data/coolify/proxy/dynamic/website-edge-prod.yml. The adjacent YAML is the deployed configuration. Traefik routes to the existing production Docker service and Q&A relay. It never uses the preview snapshot. Preserve the service identifiers when redeploying, or update both the route and the monitoring selector together. The public priorities 180–195 sit above the origin deny and below the authenticated CloudFront and socket routes. Never print the guarded rules. Do not restart the shared proxy.
+
+The edge upgrades HTTP, redirects www, strips untrusted identity headers, rejects empty User-Agent, and limits each peer to 2,000 requests per 300 seconds with a burst of 100 to accommodate page assets. Django controls response caching. The direct route has no shared edge cache, stale response fallback, managed WAF or CRS inspection. The qualification fixtures in the parent directory are isolated from this live path.
+
+## Verification and rollback
+
+1. Confirm the direct path with a trusted HTTPS GET using curl --resolve datatalks.club:443:161.97.85.10. Check /health/ready for HTTP 200 and the ready marker. Check home, login with private/no-store, sitemap and a versioned asset. Confirm www redirects to apex with the same path and query. Verify origin.website.datatalks.club refuses unauthenticated access. Check the Q&A relay and Hub separately.
+2. On contabo-obs check both public blackbox probes, up for traefik-website-edge, service counters, and the obs-website-edge rule group. The offsite readiness monitor uses incident-gate. Alertmanager sends F4 warnings to dev-only and A1 outages to prod-real. Both deliver to the dev mailbox. See the observability repository's docs/website-edge-monitoring.md.
+3. If rollback is needed, verify E1VNMGFFIXBOXX is Deployed and enabled. Test the viewer hostname through d2tuu09h433kq5.cloudfront.net using curl --connect-to datatalks.club:443:d2tuu09h433kq5.cloudfront.net:443 with HTTPS and /health/ready. Retain the current rotated header at the distribution and the origin.
+4. Verify the main identity 387546586013, public zone Z0281242PI0PE0H5MGDA and exact current records. Submit rollback.json as a single Route 53 change batch with profile main. It deletes only the two exact A records and recreates the four previous aliases. Stop on any drift. Wait for INSYNC, query all four authorities and repeat the HTTPS probes through public DNS.
+5. Keep the direct routes serving cached A answers during DNS drain. If retiring the direct route later, move only website-edge-prod.yml outside the watched directory after confirming its checksum. Preserve all original guards and relay files. Keep the CloudFront fallback until explicitly retired.

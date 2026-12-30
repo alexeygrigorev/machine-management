@@ -1,0 +1,58 @@
+http:
+  routers:
+    website-edge-http:
+      rule: '(Host(`datatalks.club`) || Host(`www.datatalks.club`)) && !PathPrefix(`/.well-known/acme-challenge/`)'
+      entryPoints: [http]
+      priority: 180
+      service: noop@internal
+      middlewares: [website-upgrade]
+    website-edge:
+      rule: 'Host(`datatalks.club`) || Host(`www.datatalks.club`)'
+      entryPoints: [https]
+      tls: {certResolver: letsencrypt}
+      priority: 180
+      service: http-0-nax9srpks6z7w1jgpebiuwuov3-web-2567@docker
+      middlewares: [website-edge-headers, website-edge-rate, website-canonical, website-compose-retry@file, dtc-origin-id@file]
+    website-edge-qna:
+      rule: 'Host(`datatalks.club`) && PathPrefix(`/ws/qna/`)'
+      entryPoints: [https]
+      tls: {}
+      priority: 190
+      service: qna-socket@file
+      middlewares: [website-edge-headers, website-edge-rate, qna-no-credentials@file]
+    website-edge-no-agent:
+      rule: '(Host(`datatalks.club`) || Host(`www.datatalks.club`)) && !HeaderRegexp(`User-Agent`, `.+`)'
+      entryPoints: [https]
+      tls: {}
+      priority: 195
+      service: noop@internal
+      middlewares: [origin-website-deny@file]
+  middlewares:
+    website-upgrade:
+      redirectScheme: {scheme: https, permanent: true}
+    website-canonical:
+      redirectRegex:
+        regex: '^https://www\.datatalks\.club/(.*)'
+        replacement: 'https://datatalks.club/${1}'
+        permanent: true
+    website-edge-rate:
+      rateLimit: {average: 2000, period: 300s, burst: 100}
+    website-edge-headers:
+      headers:
+        stsSeconds: 31536000
+        stsIncludeSubdomains: true
+        frameDeny: true
+        contentTypeNosniff: true
+        browserXssFilter: true
+        referrerPolicy: strict-origin-when-cross-origin
+        customRequestHeaders:
+          X-Origin-Verify: ""
+          CloudFront-Viewer-Address: ""
+          X-Dtc-Cache-Partition: ""
+          X-Canary-Client: ""
+          CF-Connecting-IP: ""
+          True-Client-IP: ""
+          Forwarded: ""
+          X-Forwarded-Prefix: ""
+        customResponseHeaders:
+          X-DTC-Edge: contabo-c
