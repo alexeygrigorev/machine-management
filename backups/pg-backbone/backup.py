@@ -104,6 +104,12 @@ def recovery_settings(settings):
     return settings
 
 
+def roles_sql(text):
+    if "CREATE ROLE" not in text or re.search(r"\bPASSWORD\s+(?!NULL\b)", text, re.IGNORECASE):
+        raise ValueError("role definitions are empty or contain a password")
+    return text
+
+
 def metadata(path, kind):
     validate(kind, path.name)
     info = json.loads((path / "metadata.json").read_text())
@@ -210,6 +216,16 @@ class Source:
             settings[name] = int(settings[name])
         return recovery_settings(settings)
 
+    def roles(self):
+        """Role attributes and memberships as SQL, never password hashes.
+
+        pg_dump leaves roles out, and row policies that name a missing role are
+        lost on restore, so every logical dump carries them in its metadata.
+        """
+        text = sp.check_output([self.bin / "pg_dumpall", "-w", "--roles-only", "--no-role-passwords"],
+                               env=self.env, text=True, timeout=30)
+        return roles_sql(text)
+
     def client(self, command, *args, stdout=None):
         self.space()
         with sp.Popen(["nice", "-n", "10", "ionice", "-c", "2", "-n", "7",
@@ -274,7 +290,7 @@ def backup(src, kind, databases, fast_checkpoint=False, drill=False):
                     with payload.open("wb") as stream:
                         src.client(src.bin / "pg_dump", "-w", "-Fc", "-d", db, stdout=stream)
                     src.client(src.bin / "pg_restore", "--list", payload, stdout=sp.DEVNULL)
-                    source_outbox(src, kind, stage, name, created)
+                    source_outbox(src, kind, stage, name, created, roles_sql=src.roles())
                 else:
                     settings = src.recovery_settings()
                     cluster = stage / "cluster"

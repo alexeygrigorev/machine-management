@@ -20,7 +20,7 @@
 #   PGPW_FILE   (default $HOME/tmp/secrets/pg-fast-raise-t1037u.pw; generated if missing)
 #   DUMPS_DIR   (default $HOME/tmp/pg-fast-raise-t1037u/dumps; storagebox copies staged here)
 #   JOBS        (default 4, passed as pg_restore -j)
-#   DBS         (default "aisl website biz_metrics dataqna boulder_plan solo_ai_berlin relay relay_dev umami")
+#   DBS         (default "aisl website biz_metrics dataqna boulder_plan solo_ai_berlin opsworkbox relay relay_dev umami")
 #   SEQUENTIAL  (default 0; when 1, restore DBs one by one and record per-DB
 #                wall seconds in $LOGDIR/per-db-times.txt — the weekly
 #                stored-backup drill needs per-DB timings)
@@ -43,7 +43,7 @@ PGUSER="${PGUSER:-drill_admin}"
 PGPW_FILE="${PGPW_FILE:-$HOME/tmp/secrets/pg-fast-raise-t1037u.pw}"
 DUMPS_DIR="${DUMPS_DIR:-$HOME/tmp/pg-fast-raise-t1037u/dumps}"
 JOBS="${JOBS:-4}"
-DBS="${DBS:-aisl website biz_metrics dataqna boulder_plan solo_ai_berlin relay relay_dev umami}"
+DBS="${DBS:-aisl website biz_metrics dataqna boulder_plan solo_ai_berlin opsworkbox relay relay_dev umami}"
 SEQUENTIAL="${SEQUENTIAL:-0}"
 PGDATA_DIR="${PGDATA_DIR:-}"
 DROP_AFTER_CENSUS="${DROP_AFTER_CENSUS:-0}"
@@ -145,6 +145,17 @@ key_tables_for_db() {
 
 LOGDIR="${LOGDIR:-$HOME/tmp/pg-fast-raise-t1037u/logs}"
 mkdir -p "$LOGDIR"
+# A dump holds row policies but not the roles they name, and pg_restore fails on
+# a policy for a missing role. Create those roles as placeholders without login.
+create_policy_roles() {
+  local db="$1" role
+  while read -r role; do
+    [[ "$role" =~ ^[a-z_][a-z0-9_]*$ ]] || continue
+    docker exec "$CONTAINER" psql -X -U "$PGUSER" -d postgres -c "CREATE ROLE ${role} NOLOGIN" >/dev/null 2>&1 || true
+  done < <(docker exec "$CONTAINER" pg_restore --schema-only -f - "/dumps/$db.dump" 2>/dev/null \
+    | sed -nE 's/^CREATE POLICY .* TO ([a-z0-9_, ]+)( USING| WITH CHECK|;).*$/\1/p' | tr -d ' ' | tr ',' '\n' | sort -u)
+}
+
 fail=0
 if [[ "$SEQUENTIAL" == "1" ]]; then
   log "restoring $DBS sequentially from bind-mounted /dumps (pg_restore -j $JOBS each, drop_after_census=$DROP_AFTER_CENSUS)"
@@ -156,6 +167,7 @@ if [[ "$SEQUENTIAL" == "1" ]]; then
   fi
   for db in $DBS; do
     docker exec "$CONTAINER" createdb -U "$PGUSER" "$db" 2>/dev/null || true
+    create_policy_roles "$db"
     t0="$(date +%s)"
     if docker exec "$CONTAINER" \
       pg_restore --no-owner --no-acl -U "$PGUSER" -d "$db" -j "$JOBS" -v "/dumps/$db.dump" \
@@ -186,6 +198,7 @@ if [[ "$SEQUENTIAL" == "1" ]]; then
 else
   for db in $DBS; do
     docker exec "$CONTAINER" createdb -U "$PGUSER" "$db" 2>/dev/null || true
+    create_policy_roles "$db"
   done
   log "databases created + /dumps mounted: $DBS"
   log "restoring $DBS in parallel (pg_restore -j $JOBS each)"

@@ -56,6 +56,16 @@ class ArchiveTest(unittest.TestCase):
         self.assertTrue(needed.is_dir())
         self.assertTrue(history.is_dir())
 
+    def test_role_definitions_never_carry_a_password(self):
+        good = "CREATE ROLE dapier_api;\nALTER ROLE dapier_api WITH LOGIN;\n"
+        self.assertEqual(backup.roles_sql(good), good)
+        for bad in ("", "ALTER ROLE x WITH LOGIN;",
+                    good + "ALTER ROLE x WITH LOGIN PASSWORD 'SCRAM-SHA-256$4096:abc';"):
+            with self.assertRaises(ValueError):
+                backup.roles_sql(bad)
+        path, info = self.put(self.source, "dump", DUMP, NOW, roles_sql=good)
+        self.assertEqual(backup.metadata(path, "dump")["roles_sql"], good)
+
     def test_local_prune_only_deletes_acknowledged_artifacts(self):
         old, _ = self.put(self.source, "wal", OLD, NOW - 3 * backup.DAY)
         pending, _ = self.put(self.source, "wal", FIRST, NOW - 3 * backup.DAY)

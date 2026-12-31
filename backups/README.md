@@ -585,6 +585,20 @@ Look for `VERIFIED`, `OFFHOST` and health results in the
 the archive without sending mail. The tests are
 `backups/tests/test-pg-backbone.sh`.
 
+A logical dump alone does not hold database roles. Each dump therefore keeps
+the role definitions, without passwords, as `roles_sql` in its
+`metadata.json`. Load them before the dump, or the row policies that name them
+are lost and the services cannot read their rows:
+
+```bash
+jq -r .roles_sql metadata.json | psql -U <admin> -d postgres   # "already exists" is harmless
+createdb -U <admin> dapier
+pg_restore -U <admin> -d dapier --exit-on-error database.dump
+```
+
+Then set the service passwords again from `~/.secrets`. A restore from base and
+WAL already contains roles and passwords and needs none of this.
+
 For logical restore, verify the recorded digest and run PG16 `pg_restore`
 against a new database from `database.dump`. Provision the application
 roles first if restoring using the original ownership. For PITR, verify and

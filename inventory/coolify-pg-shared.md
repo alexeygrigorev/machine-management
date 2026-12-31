@@ -81,3 +81,13 @@ dumps taken 13:21 UTC.
 - `app.backup_canary` keeps the dumps above the 1,024-byte minimum. The source tables were empty, so
   keep it until real data exists.
 - In the weekly restore drill since 2026-12-29. First restores from the Storagebox copy matched the source.
+
+## opsworkbox (added 2026-12-31 by the small-apps track, live since 01:16 UTC)
+
+Provisioned by the small-apps head, who also added it to `PG_SHARED_DBS`. Track 0 added it to
+`EXPECT_DBS` and to the weekly restore drill (`app.items`, `app.journal`).
+
+- Row policies depend on its login roles. The nightly pg-shared dumps do not carry roles, so a
+  restore from a dump alone must create them first (the WAL and base backups include them).
+- `opsworkbox_app` may open 60 connections and `pocketshell_sync_app` also 60. The instance allows 100
+  in total and serves live AISL. Lowering them is with the small-apps head.

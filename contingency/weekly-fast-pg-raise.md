@@ -30,6 +30,7 @@ and previous count files use literal keys such as `dataqna.dataqna.items`.
 | dataqna | `dataqna.items dataqna.writer` |
 | boulder_plan | `boulder.migration boulder.items` |
 | solo_ai_berlin | `solo_v1.imported_snapshot solo_v1.applications` |
+| opsworkbox | `app.items app.journal` |
 | relay | `email_events`, `contacts` |
 | relay_dev | `email_events` |
 | umami | `website_event`, `session` |

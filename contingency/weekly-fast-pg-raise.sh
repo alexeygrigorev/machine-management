@@ -55,7 +55,7 @@ PORT="${PORT:-}"
 JOBS="${JOBS:-4}"
 # cmp was dropped from pg-shared on 2026-12-14 after its final archive
 # (cmp-final-20261214T070408Z.dump.gz; backups/README.md, intake e0a31656).
-DBS="${DBS:-aisl website biz_metrics dataqna boulder_plan solo_ai_berlin relay relay_dev umami}"
+DBS="${DBS:-aisl website biz_metrics dataqna boulder_plan solo_ai_berlin opsworkbox relay relay_dev umami}"
 TEARDOWN="${TEARDOWN:-1}"
 MIRROR_ROOT="${MIRROR_ROOT:-$HOME/storagebox/backups/s3/coolify/postgres}"
 S3_FALLBACK="${S3_FALLBACK:-1}"
@@ -95,7 +95,7 @@ fi
 
 stack_of() {
   case "$1" in
-    cmp|aisl|biz_metrics|dataqna|boulder_plan|solo_ai_berlin) echo "pg-shared" ;;
+    cmp|aisl|biz_metrics|dataqna|boulder_plan|solo_ai_berlin|opsworkbox) echo "pg-shared" ;;
     website) echo "pg-website" ;;
     relay|relay_dev) echo "pg-relay" ;;
     umami) echo "pg-umami" ;;
@@ -120,6 +120,7 @@ key_tables_of() {
     dataqna) echo "dataqna.items dataqna.writer" ;;
     boulder_plan) echo "boulder.migration boulder.items" ;;
     solo_ai_berlin) echo "solo_v1.imported_snapshot solo_v1.applications" ;;
+    opsworkbox) echo "app.items app.journal" ;;
     relay) echo "email_events contacts" ;;
     relay_dev) echo "email_events" ;;
     umami) echo "website_event session" ;;
@@ -252,7 +253,7 @@ fi
 
 # ---- live read-only counts (before the raise; prod untouched) ----
 PG_SHARED_C=""; PG_RELAY_C=""; UMAMI_C="$UMAMI_CONTAINER"
-if [[ " $DBS " == *" cmp "* || " $DBS " == *" aisl "* || " $DBS " == *" biz_metrics "* || " $DBS " == *" dataqna "* || " $DBS " == *" boulder_plan "* || " $DBS " == *" solo_ai_berlin "* ]]; then
+if [[ " $DBS " == *" cmp "* || " $DBS " == *" aisl "* || " $DBS " == *" biz_metrics "* || " $DBS " == *" dataqna "* || " $DBS " == *" boulder_plan "* || " $DBS " == *" solo_ai_berlin "* || " $DBS " == *" opsworkbox "* ]]; then
   mapfile -t _pgb < <(ssh_host "$CONTABO_B" 'sudo -n docker ps --filter label=coolify.resourceName=pg-shared --format "{{.Names}}"' || true)
   PG_SHARED_C="${_pgb[0]:-}"
 fi
