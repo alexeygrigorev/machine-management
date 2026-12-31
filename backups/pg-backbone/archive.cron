@@ -3,7 +3,9 @@ SHELL=/bin/bash
 PATH=/usr/local/sbin:/usr/sbin:/usr/bin:/bin
 HOME=/home/alexey
 MAILTO=""
-* * * * * alexey { pg-backbone-backup pull wal || pg-backbone-healthcheck archive-health; } 2>&1 | logger -t pg-backbone-wal-pull
+# WAL copying must survive an overloaded operator box: raise CPU and disk
+# priority and protect it from the OOM killer (needs root), then run as alexey.
+* * * * * root choom -n -800 -- nice -n -10 ionice -c2 -n0 setpriv --reuid=alexey --regid=alexey --init-groups env USER=alexey LOGNAME=alexey bash -c '{ pg-backbone-backup pull wal || pg-backbone-healthcheck archive-health; } 2>&1 | logger -t pg-backbone-wal-pull'
 */5 * * * * alexey pg-backbone-backup pull dump 2>&1 | logger -t pg-backbone-dump-pull
 */5 * * * * alexey pg-backbone-backup pull base 2>&1 | logger -t pg-backbone-base-pull
 30 6 * * * alexey pg-backbone-backup archive-prune 2>&1 | logger -t pg-backbone-prune
