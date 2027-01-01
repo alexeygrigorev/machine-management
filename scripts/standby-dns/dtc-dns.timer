@@ -1,0 +1,10 @@
+[Unit]
+Description=Refresh and verify datatalks.club standby DNS every minute
+
+[Timer]
+OnBootSec=45s
+OnUnitInactiveSec=60s
+AccuracySec=3s
+
+[Install]
+WantedBy=timers.target

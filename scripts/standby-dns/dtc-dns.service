@@ -1,0 +1,20 @@
+[Unit]
+Description=Validate and refresh datatalks.club fallback DNS
+After=network-online.target nsd.service
+Requires=nsd.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -IB /etc/dtc-dns/standby.py
+TimeoutStartSec=90
+UMask=0077
+NoNewPrivileges=yes
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ReadWritePaths=/etc/nsd /etc/dtc-dns
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK

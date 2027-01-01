@@ -1,0 +1,14 @@
+server:
+    ip-address: ADDRESS
+    do-ip6: no
+    hide-version: yes
+    hide-identity: yes
+    minimal-responses: yes
+    refuse-any: yes
+    rrl-ratelimit: 100
+    rrl-slip: 2
+    zonesdir: "/etc/nsd"
+    database: ""
+zone:
+    name: "datatalks.club."
+    zonefile: "datatalks.club.zone"
