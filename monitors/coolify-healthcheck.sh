@@ -1610,12 +1610,27 @@ check_dapier() {
 #     RELOAD or a hand edit left behind);
 # and that the primary container is not in recovery. Credentials never leave
 # the awk filter: only host:port and database name are kept.
+# A deploy can remove a container between `docker ps` and `docker inspect`,
+# which then exits 1 (false page on 2027-01-02). Take the whole snapshot again
+# rather than keep the survivors: the replacement container must be checked
+# too. A daemon that does not answer fails `docker ps` or every attempt.
 website_db_target_records() {
-  local ids
-  ids="$(docker ps -aq 2>/dev/null)" || return 1
-  [[ -n "${ids//[[:space:]]/}" ]] || return 0
+  local ids records attempt
+  for attempt in 1 2 3; do
+    [[ "$attempt" -eq 1 ]] || sleep 1
+    ids="$(docker ps -aq 2>/dev/null)" || return 1
+    [[ -n "${ids//[[:space:]]/}" ]] || return 0
+    if records="$(website_db_inspect_records "$ids")"; then
+      printf '%s\n' "$records"
+      return 0
+    fi
+  done
+  return 1
+}
+
+website_db_inspect_records() { # container ids, whitespace separated
   # shellcheck disable=SC2086
-  docker inspect -f '@@c {{.Name}} {{.State.Status}}{{"\n"}}{{range .Config.Env}}{{println .}}{{end}}' $ids 2>/dev/null |
+  docker inspect -f '@@c {{.Name}} {{.State.Status}}{{"\n"}}{{range .Config.Env}}{{println .}}{{end}}' $1 2>/dev/null |
     awk '
       function clean(v) { return (v ~ /^[A-Za-z0-9._:-]+$/) ? v : "?" }
       function flush() {

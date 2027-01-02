@@ -19,7 +19,13 @@ case "${1:-}" in
   ps)
     for a in "$@"; do [[ "$a" == "-aq" ]] && { [[ "${STUB_PS_RC:-0}" == 0 ]] || exit 1; echo c1; exit 0; }; done
     exit 0 ;;
-  inspect) printf '%s\n' "${STUB_INSPECT:-}"; exit 0 ;;
+  inspect)
+    # The first STUB_VANISH inspects lose a container: survivors on stdout, rc 1.
+    n=$(( $(cat "$STATE_DIR/inspects" 2>/dev/null || echo 0) + 1 )); echo "$n" > "$STATE_DIR/inspects"
+    if (( n <= ${STUB_VANISH:-0} )); then
+      printf '%s\n' "${STUB_SURVIVORS:-}"; echo "Error: No such object: c1" >&2; exit 1
+    fi
+    printf '%s\n' "${STUB_INSPECT:-}"; exit 0 ;;
   exec)
     for a in "$@"; do
       case "$a" in
@@ -121,6 +127,20 @@ expect "no consumer -> FAIL" "FAIL check=website-db-target: .*no running contain
 
 o=$(run "${ON[@]}" STUB_PS_RC=1)
 expect "docker not answering -> FAIL" 'FAIL check=website-db-target: cannot list containers' "$o"
+
+# 2027-01-02: a deploy removed a container between `docker ps` and `docker inspect`
+survivor="$(web web-1 running pg-website:5432 website)"
+o=$(run "${ON[@]}" STUB_VANISH=1 STUB_SURVIVORS="$survivor" STUB_INSPECT="$survivor
+$(web worker-2 running pg-website:5432 website)")
+expect "container vanished before inspect -> OK on a fresh snapshot" 'OK check=website-db-target: 2 running consumer\(s\)' "$o"
+refuse "vanished container does not page" 'FAIL check=website-db-target' "$o"
+
+o=$(run "${ON[@]}" STUB_VANISH=1 STUB_SURVIVORS="$survivor" STUB_INSPECT="$survivor
+$(web worker-2 running 10.100.0.2:5432 website)")
+expect "stale replacement container after a vanish -> FAIL" 'FAIL check=website-db-target: expected pg-website:5432: worker-2\(running\):DATABASE_URL->10.100.0.2:5432/website;' "$o"
+
+o=$(run "${ON[@]}" STUB_VANISH=99 STUB_INSPECT="$survivor")
+expect "inspect failing every time -> FAIL" 'FAIL check=website-db-target: cannot list containers' "$o"
 
 # alert-only: nothing mutating, exec only for the two read-only queries
 if sed -n '/^website_db_target_records()/,/^# ---- run ----/p' "$SCRIPT" | grep -vE '^\s*#' | grep -Eq 'docker (start|restart|rm|stop|kill|run|create) '; then
